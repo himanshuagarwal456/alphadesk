@@ -159,6 +159,7 @@ def test_risk_version_records_its_parameters() -> None:
     assert p["covariance_half_life_days"] == 90
     assert p["specific_half_life_days"] == 180
     assert p["covariance_shrinkage"] == 0.1
+    assert p["covariance_shrinkage_target"] == "equal-weighted window covariance"
     assert p["specific_min_observations"] == 60
     assert p["min_names_per_day"] == 40
     assert p["return_clip_mads"] == 5

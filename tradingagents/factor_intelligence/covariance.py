@@ -8,9 +8,15 @@ matrix. Pure numpy.
   day has weight 0.5 ** (a / half_life); half-life 90 days by default.
 - Demeaned with the weighted mean, and divided by the reliability-weights
   denominator Σw - Σw²/Σw, so equal weights give the usual sample covariance.
-- Shrunk toward its own diagonal with intensity ``shrinkage`` (0.1):
-  C = (1 - δ) S + δ diag(S). Variances are unchanged; correlations shrink
-  toward zero by (1 - δ).
+- Shrunk toward the equal-weighted covariance of the same days with
+  intensity ``shrinkage`` (0.1): C = (1 - δ) S_ewma + δ S_equal, where
+  S_equal is the plain sample covariance of the days used (demeaned with
+  their simple mean, divided by n - 1). The target is stable (every day of
+  the window weighs the same) and keeps the correlation structure, so a book
+  hedged across correlated factors (SIZE against LIQUIDITY, one sector
+  against another) keeps its hedge. Shrinking toward the matrix's own
+  diagonal instead cut every correlation by δ, which read such books 20-40%
+  high on live prices. ``sample_matrix`` is the EWMA matrix before shrinkage.
 - Annualized ×252.
 
 A factor with no return on any day of the window (SECTOR_OTHER, which has no
@@ -34,6 +40,7 @@ import pandas as pd
 
 DEFAULT_COVARIANCE_HALF_LIFE = 90.0
 DEFAULT_SHRINKAGE = 0.1
+SHRINKAGE_TARGET = "equal-weighted window covariance"
 ANNUALIZATION = 252
 
 
@@ -72,7 +79,7 @@ class FactorCovarianceEstimate:
 
     factor_codes: tuple[str, ...]
     matrix: np.ndarray  # annualized, shrunk
-    sample_matrix: np.ndarray  # annualized, before shrinkage
+    sample_matrix: np.ndarray  # annualized EWMA, before shrinkage
     observation_count: int  # days used
     effective_observations: float
     first_date: str | None
@@ -116,7 +123,7 @@ def covariance_parameters(
         "covariance": "ewma",
         "covariance_half_life_days": float(half_life),
         "covariance_shrinkage": float(shrinkage),
-        "covariance_shrinkage_target": "own diagonal",
+        "covariance_shrinkage_target": SHRINKAGE_TARGET,
         "covariance_demeaned": "ewma-weighted mean",
         "annualization": int(annualization),
     }
@@ -145,7 +152,8 @@ def estimate_factor_covariance(
     dates: Sequence | None = None,
 ) -> FactorCovarianceEstimate:
     """EWMA covariance of daily ``factor_returns`` (days x factors, oldest
-    first, NaN where missing), shrunk toward its diagonal and annualized.
+    first, NaN where missing), shrunk toward the equal-weighted covariance of
+    the same days and annualized.
 
     A DataFrame supplies its own factor codes and dates.
     """
@@ -210,7 +218,12 @@ def estimate_factor_covariance(
     denom = sw - np.sum(w**2) / sw
     sample = (D.T * w) @ D / denom
     sample = 0.5 * (sample + sample.T)
-    shrunk = (1.0 - shrinkage) * sample + shrinkage * np.diag(np.diag(sample))
+    # The target: the same days, equal weights, demeaned with their simple
+    # mean and divided by n - 1.
+    E = X - X.mean(axis=0)
+    target = E.T @ E / (X.shape[0] - 1)
+    target = 0.5 * (target + target.T)
+    shrunk = (1.0 - shrinkage) * sample + shrinkage * target
 
     return FactorCovarianceEstimate(
         factor_codes=tuple(c for c, k in zip(codes, keep, strict=True) if k),

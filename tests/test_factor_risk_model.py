@@ -19,6 +19,7 @@ from tradingagents.factor_intelligence.covariance import (
     ANNUALIZATION,
     DEFAULT_COVARIANCE_HALF_LIFE,
     DEFAULT_SHRINKAGE,
+    SHRINKAGE_TARGET,
     estimate_factor_covariance,
     ewma_weights,
 )
@@ -107,7 +108,8 @@ def test_covariance_defaults_are_recorded(covariance) -> None:
     p = covariance.parameters
     assert p["covariance_half_life_days"] == 90
     assert p["covariance_shrinkage"] == 0.1
-    assert p["covariance_shrinkage_target"] == "own diagonal"
+    assert SHRINKAGE_TARGET == "equal-weighted window covariance"
+    assert p["covariance_shrinkage_target"] == "equal-weighted window covariance"
     assert p["annualization"] == 252
 
 
@@ -144,17 +146,68 @@ def test_ewma_covariance_matches_a_direct_computation() -> None:
     assert var(late) > var(early) > var(R)
 
 
-def test_shrinkage_keeps_variances_and_shrinks_covariances() -> None:
+def _planted_pair(rho: float = 0.9, vols=(0.21, 0.24), days: int = 504, seed: int = 5):
+    """Two daily factor returns with correlation ``rho`` and the given annual vols."""
+    daily = np.asarray(vols) / math.sqrt(252)
+    cov = np.outer(daily, daily) * np.array([[1.0, rho], [rho, 1.0]])
+    z = np.random.default_rng(seed).standard_normal((days, 2))
+    return z @ np.linalg.cholesky(cov).T
+
+
+def test_shrinkage_mixes_the_ewma_and_equal_weighted_covariances() -> None:
     rng = np.random.default_rng(5)
     common = rng.normal(0, 0.01, 400)
-    R = np.column_stack([common + rng.normal(0, 0.005, 400) for _ in range(3)])
+    # Volatility rises through the window, so EWMA and equal weights differ.
+    scale = np.linspace(0.5, 1.5, 400)[:, None]
+    R = np.column_stack([common + rng.normal(0, 0.005, 400) for _ in range(3)]) * scale
+    equal = np.cov(R, rowvar=False, ddof=1) * 252
     est = estimate_factor_covariance(R)
     S, C = est.sample_matrix, est.matrix
-    assert np.allclose(np.diag(C), np.diag(S), rtol=1e-12)
-    off = ~np.eye(3, dtype=bool)
-    assert np.allclose(C[off], 0.9 * S[off], rtol=1e-12)
+    assert not np.allclose(S, equal, rtol=0.05)
+    assert np.allclose(C, 0.9 * S + 0.1 * equal, rtol=1e-12)
+    # δ = 0 is the EWMA covariance, δ = 1 the equal-weighted one; the EWMA
+    # matrix is reported unshrunk either way.
+    none = estimate_factor_covariance(R, shrinkage=0.0)
+    assert np.allclose(none.matrix, S, rtol=1e-12, atol=0)
+    assert np.allclose(none.sample_matrix, S, rtol=1e-12, atol=0)
     full = estimate_factor_covariance(R, shrinkage=1.0)
-    assert np.allclose(full.matrix, np.diag(np.diag(full.sample_matrix)))
+    assert np.allclose(full.matrix, equal, rtol=1e-12, atol=0)
+    assert np.allclose(full.sample_matrix, S, rtol=1e-12, atol=0)
+
+
+def test_shrinkage_keeps_a_strong_correlation() -> None:
+    R = _planted_pair(rho=0.9)
+    est = estimate_factor_covariance(R)
+    corr = est.correlation_frame().to_numpy()
+    assert np.allclose(corr, corr.T)
+    assert corr[0, 1] >= 0.85
+    # The old own-diagonal target cut it by δ.
+    S = est.sample_matrix
+    sample_corr = S[0, 1] / math.sqrt(S[0, 0] * S[1, 1])
+    assert corr[0, 1] == pytest.approx(sample_corr, abs=0.02)
+
+
+def test_a_book_hedged_across_correlated_factors_models_near_its_realized_vol() -> None:
+    # Live-sized SIZE / LIQUIDITY: daily returns correlated 0.9, annual vols
+    # about 21% and 24%, and a large-cap book short SIZE and long LIQUIDITY.
+    R = _planted_pair(rho=0.9, vols=(0.21, 0.24))
+    x = np.array([-1.25, 1.17])
+    book = R @ x
+
+    w = ewma_weights(len(book), DEFAULT_COVARIANCE_HALF_LIFE)
+    mean = w @ book / w.sum()
+    realized = math.sqrt(
+        w @ (book - mean) ** 2 / (w.sum() - (w**2).sum() / w.sum()) * 252
+    )
+
+    est = estimate_factor_covariance(R)
+    predicted = math.sqrt(x @ est.matrix @ x)
+    assert predicted / realized == pytest.approx(1.0, abs=0.15)
+
+    # Shrinking toward the own diagonal, as before, reads it far too high.
+    S = est.sample_matrix
+    old = (1 - DEFAULT_SHRINKAGE) * S + DEFAULT_SHRINKAGE * np.diag(np.diag(S))
+    assert math.sqrt(x @ old @ x) / realized > 1.15
 
 
 def test_annualization_scales_by_252() -> None:
@@ -185,7 +238,9 @@ def test_factor_without_returns_is_excluded_and_skipped_days_left_out(covariance
     mu = wk @ X / wk.sum()
     D = X - mu
     S = (D.T * wk) @ D / (wk.sum() - (wk**2).sum() / wk.sum()) * 252
-    expected = 0.9 * S + 0.1 * np.diag(np.diag(S))
+    # The target uses the same days: the left-out ones are not in it either.
+    equal = np.cov(X, rowvar=False, ddof=1) * 252
+    expected = 0.9 * S + 0.1 * equal
     assert np.allclose(est.matrix, expected, rtol=1e-12)
 
 

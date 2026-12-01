@@ -1071,7 +1071,10 @@ open or was bent:
   Settings "Load factor exposures" button (Batch 1) is unchanged.
 - **Defaults** (recorded on the version): 504 trading days of history,
   covariance half-life 90 days, specific-risk half-life 180 days, covariance
-  shrinkage 0.1 toward its diagonal, 60-observation minimum for specific risk,
+  shrinkage 0.1 toward the equal-weighted covariance of the same window
+  (which keeps factor correlations; shrinking toward the matrix's own
+  diagonal cut them and read hedged books 20–40% high on live prices),
+  60-observation minimum for specific risk,
   returns clipped at 5 MADs, 40-name minimum per regression day, sqrt(market
   cap) regression weights, annualization ×252, reconciliation tolerance 1e-6.
 - **Weights and coverage.** Weights are market value over NAV including cash
@@ -1083,9 +1086,13 @@ open or was bent:
 Known limits: on fixture prices some style factors are separated poorly
 (estimated vs planted factor returns correlate 0.32 for LIQUIDITY, 0.44 for
 SIZE, 0.52 for LOW_VOLATILITY), so the illustrative label says the split among
-style factors is not reliable. On live prices, total volatilities for
-universe names have run 30–50% high, traced to the covariance shrinkage; the
-headline volatility inherits this.
+style factors is not reliable. On live prices, SIZE and LIQUIDITY exposures
+are nearly collinear among the 50 large caps (their estimated factor returns
+correlate about 0.9), so a large-cap book shows large, opposite-signed SIZE
+and LIQUIDITY contributions, with LIQUIDITY often the largest factor. The
+earlier overstatement of total volatility (30–50% on live prices) came from
+shrinking the covariance toward its diagonal, which broke that hedge; the
+window target fixes the level, not the split between the two factors.
 
 ### Batch 3 — Benchmark and Attribution
 

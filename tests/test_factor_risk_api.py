@@ -7,6 +7,7 @@ fail loudly, or to serve canned closes where a live path is under test.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 
@@ -17,7 +18,12 @@ import pytest
 from tradingagents.dataflows import stockstats_utils
 from tradingagents.factor_intelligence import prices, risk_model as risk_models
 from tradingagents.factor_intelligence.catalog import MODEL_NAME
-from tradingagents.factor_intelligence.covariance import ewma_weights
+from tradingagents.factor_intelligence.covariance import (
+    SHRINKAGE_TARGET,
+    covariance_parameters,
+    estimate_factor_covariance,
+    ewma_weights,
+)
 from tradingagents.factor_intelligence.factor_returns import (
     FIXED_EXPOSURES_DISCLOSURE,
     fixture_universe_exposures,
@@ -41,8 +47,12 @@ from tradingagents.factor_intelligence.portfolio_risk import (
     time_series_exposures,
 )
 from tradingagents.factor_intelligence.risk_decomposition import decompose_portfolio_risk
+from tradingagents.factor_intelligence.schemas import ModelStatus
 from tradingagents.factor_intelligence.service import FactorIntelligenceService
 from tradingagents.persistence.models import PortfolioFactorExposureRow
+from tradingagents.persistence.repositories.factor_intelligence import (
+    FactorIntelligenceRepository,
+)
 from tradingagents.persistence.session import SessionFactory, create_engine_from_url
 from tradingagents.portfolio.schemas import Portfolio, Position
 
@@ -287,6 +297,67 @@ def test_factor_risk_uses_the_version_for_the_books_date_not_the_latest_active(
     assert version["effective_date"] == BOOK_DATE
     assert version["id"] != later.id
     assert estimate_calls == ["2026-11-30", BOOK_DATE]
+
+
+def _own_diagonal_covariance(frame, **kw):
+    """The covariance as built before the target changed: shrunk toward its
+    own diagonal."""
+    est = estimate_factor_covariance(frame, **kw)
+    S, d = est.sample_matrix, 0.1
+    return dataclasses.replace(
+        est,
+        matrix=(1 - d) * S + d * np.diag(np.diag(S)),
+        parameters={**est.parameters, "covariance_shrinkage_target": "own diagonal"},
+    )
+
+
+def test_factor_risk_builds_a_new_version_over_one_stored_under_the_old_target(
+    api, estimate_calls
+) -> None:
+    client, factory = api
+    _import_book(client, _headers())
+
+    # A version for the book's date stored under the old own-diagonal target.
+    with pytest.MonkeyPatch.context() as old:
+        old.setattr(
+            risk_models,
+            "covariance_parameters",
+            lambda: {**covariance_parameters(), "covariance_shrinkage_target": "own diagonal"},
+        )
+        old.setattr(risk_models, "estimate_factor_covariance", _own_diagonal_covariance)
+        with factory.session_scope() as session:
+            stale = FactorIntelligenceService(session, workspace_id="x").ensure_risk_model(
+                BOOK_DATE
+            )
+    assert stale.estimation_parameters["covariance_shrinkage_target"] == "own diagonal"
+    assert stale.status == ModelStatus.ACTIVE
+    current_id = risk_models.risk_model_version_id(BOOK_DATE, "fixture")
+    assert stale.id != current_id
+
+    # The next request builds the version under the current parameters and
+    # serves it.
+    resp = client.get("/v1/portfolios/current/factor-risk", headers=_headers())
+    assert resp.status_code == 200, resp.text
+    version = resp.json()["model_version"]
+    assert version["id"] == current_id
+    assert version["effective_date"] == BOOK_DATE
+    assert version["parameters"]["covariance_shrinkage_target"] == SHRINKAGE_TARGET
+    assert estimate_calls == [BOOK_DATE, BOOK_DATE]
+
+    # The old version stays stored (archived, not deleted), with its numbers.
+    with factory.session_scope() as session:
+        repo = FactorIntelligenceRepository(session)
+        kept = repo.get_model(stale.id)
+        assert kept is not None and kept.status == ModelStatus.ARCHIVED
+        assert repo.get_factor_covariance(stale.id) is not None
+        assert repo.get_model(current_id).status == ModelStatus.ACTIVE
+        ids = {m.id for m in repo.list_models(risk_models.RISK_MODEL_NAME)}
+        assert ids == {stale.id, current_id}
+
+    # And it is reused after that.
+    again = client.get("/v1/portfolios/current/factor-risk", headers=_headers())
+    assert again.json()["model_version"]["id"] == current_id
+    assert estimate_calls == [BOOK_DATE, BOOK_DATE]
 
 
 def test_factor_exposures_ignores_a_risk_version_id(api) -> None:
