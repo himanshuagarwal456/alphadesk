@@ -4,16 +4,51 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 from sqlalchemy import Engine, create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from .models import Base
 from .settings import PersistenceSettings, load_persistence_settings
 
 
+class DatabasePathError(RuntimeError):
+    """The directory for a SQLite database file could not be created."""
+
+
+def ensure_sqlite_parent_dir(database_url: str) -> Path | None:
+    """Create the parent directory of a file-backed SQLite database.
+
+    Returns the directory, or ``None`` (touching nothing) for non-SQLite URLs,
+    in-memory databases and ``file:`` URIs. Relative paths resolve against the
+    current working directory, as SQLite resolves them; ``~`` is not expanded.
+    Raises :class:`DatabasePathError` when the directory cannot be created.
+    """
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite":
+        return None
+    database = url.database
+    if not database or database == ":memory:":
+        return None
+    if str(url.query.get("uri", "")).lower() in {"true", "1"} or database.startswith("file:"):
+        return None
+    parent = Path(database).parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        reason = exc.strerror or str(exc)
+        raise DatabasePathError(
+            f"Cannot create the database directory {parent}: {reason}. "
+            "Create that directory, or set ALPHADESK_DATABASE_URL to a writable location."
+        ) from exc
+    return parent
+
+
 def create_engine_from_url(database_url: str) -> Engine:
     """Create an engine; enable SQLite foreign keys when applicable."""
+    ensure_sqlite_parent_dir(database_url)
     connect_args: dict = {}
     if database_url.startswith("sqlite"):
         # Allow FastAPI TestClient / multi-thread access to a shared file DB.

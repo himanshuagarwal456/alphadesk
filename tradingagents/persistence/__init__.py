@@ -7,16 +7,24 @@ the multi-user product surface.
 
 from .exporters import CompatibilityExporter
 from .object_store import LocalObjectStore, ObjectStore
-from .session import SessionFactory, create_engine_from_url, get_session_factory
+from .session import (
+    DatabasePathError,
+    SessionFactory,
+    create_engine_from_url,
+    ensure_sqlite_parent_dir,
+    get_session_factory,
+)
 from .settings import PersistenceSettings, load_persistence_settings
 
 __all__ = [
     "CompatibilityExporter",
+    "DatabasePathError",
     "LocalObjectStore",
     "ObjectStore",
     "PersistenceSettings",
     "SessionFactory",
     "create_engine_from_url",
+    "ensure_sqlite_parent_dir",
     "get_session_factory",
     "load_persistence_settings",
 ]
