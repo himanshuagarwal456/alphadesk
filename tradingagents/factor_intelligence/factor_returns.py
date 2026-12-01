@@ -22,6 +22,9 @@ the residual of every security in the regression.
 - A day with fewer than ``min_names`` (40) names is skipped and listed, as is
   a day whose remaining exposures are collinear or leave no residual degrees
   of freedom.
+- Leverage is each name's diagonal of the day's WLS hat matrix
+  H = X(XᵀWX)⁻¹XᵀW. Under the WLS variance assumption a residual's variance is
+  (1 - h_ii) times the name's specific variance, which specific risk corrects.
 - Residuals are each name's actual (unclipped) return minus its fitted
   return, so specific risk sees the jumps the clip keeps out of the factor
   estimates. R² and standard errors describe the fitted (clipped) regression.
@@ -216,6 +219,7 @@ class FactorReturnEstimate:
     condition_number: np.ndarray  # days; of XᵀWX over the day's active columns
     clipped_count: np.ndarray  # days; returns moved by the MAD clip
     residuals: np.ndarray  # days x securities; actual return - fitted
+    leverage: np.ndarray  # days x securities; diagonal of the day's WLS hat matrix
     skipped_days: tuple[SkippedDay, ...]
     parameters: dict[str, Any] = field(default_factory=dict)
 
@@ -234,6 +238,9 @@ class FactorReturnEstimate:
 
     def residuals_frame(self) -> pd.DataFrame:
         return pd.DataFrame(self.residuals, index=self._index(), columns=self.symbols)
+
+    def leverage_frame(self) -> pd.DataFrame:
+        return pd.DataFrame(self.leverage, index=self._index(), columns=self.symbols)
 
     def diagnostics_frame(self) -> pd.DataFrame:
         return pd.DataFrame(
@@ -332,6 +339,7 @@ def estimate_factor_returns(
     cond_out = np.full(n_days, np.nan)
     clip_out = np.zeros(n_days, dtype=int)
     resid_out = np.full((n_days, n_sec), np.nan)
+    lev_out = np.full((n_days, n_sec), np.nan)
     skipped: list[SkippedDay] = []
 
     def skip(t: int, n: int, reason: str) -> None:
@@ -390,6 +398,9 @@ def estimate_factor_returns(
         r2_out[t] = 1.0 - float(np.sum(w * e_fit**2)) / total if total > 0 else np.nan
         cond_out[t] = float((s[0] / s[-1]) ** 2)
         resid_out[t, names] = r_raw - fitted
+        # h_ii = w_i x_i'(X'WX)^-1 x_i: the share of a name's own return its
+        # fit absorbs. Specific risk divides squared residuals by 1 - h_ii.
+        lev_out[t, names] = (U**2).sum(axis=1)
 
     return FactorReturnEstimate(
         dates=date_labels,
@@ -403,6 +414,7 @@ def estimate_factor_returns(
         condition_number=cond_out,
         clipped_count=clip_out,
         residuals=resid_out,
+        leverage=lev_out,
         skipped_days=tuple(skipped),
         parameters=estimation_parameters(
             weighting=weighting, clip_mads=clip_mads, min_names=min_names
