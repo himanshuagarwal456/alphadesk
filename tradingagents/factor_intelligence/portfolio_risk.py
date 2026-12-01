@@ -32,6 +32,14 @@ Per holding:
 
 Weights are market value / NAV with NAV including cash; coverage is by gross
 weight over the holdings whose weight is known.
+
+The report also carries, for §29, the modeled holdings' realized volatility
+at the same weights on the version's own window (``realized_volatility``:
+EWMA at the covariance half-life and over the full window, and the modeled
+total over each), and the version's stored backtest report (``backtest``).
+Every priced holding's returns are loaded once, from the version's price
+source: a universe name's returns only feed its realized volatility, never
+its model.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ import numpy as np
 import pandas as pd
 
 from tradingagents.factor_intelligence import prices
+from tradingagents.factor_intelligence.backtest import realized_vs_predicted
 from tradingagents.factor_intelligence.covariance import ewma_weights
 from tradingagents.factor_intelligence.exposures import _sector_factor_code
 from tradingagents.factor_intelligence.factor_returns import (
@@ -66,6 +75,8 @@ from tradingagents.factor_intelligence.schemas import (
     HoldingRiskContribution,
     LowConfidenceHolding,
     PortfolioFactorRiskReport,
+    RealizedVolatilityOut,
+    RiskModelBacktestOut,
     RiskModelVersionSummary,
     SecurityFundamentalSnapshot,
     SpecificRiskContributionOut,
@@ -114,6 +125,14 @@ RETURNS_BASED_EXPOSURES_DISCLOSURE = (
 AUTO_FALLBACK_DISCLOSURE = (
     "This date's risk model was estimated on fixture prices, not live market "
     "prices. Request price_source=live to estimate it on live prices."
+)
+
+REALIZED_VOLATILITY_DISCLOSURE = (
+    "Realized volatility is historical, not a forecast: the modeled holdings at "
+    "today's weights (cash at zero return), on the risk model's own window of "
+    "daily returns from its price source, exponentially weighted with the "
+    "covariance half-life and over the full window. It covers modeled holdings "
+    "only: unmodeled holdings are left out of it as they are of the modeled total."
 )
 
 NO_PRICES = "no prices"
@@ -396,11 +415,23 @@ def portfolio_factor_risk(
             )
         )
 
+    # Every priced holding's returns on the version's dates, from its source:
+    # a universe name's only feed realized volatility.
+    dates = [str(d) for d in model.factor_returns.index]
+    returns = (
+        load_returns(
+            [h.symbol for h in priced],
+            dates=dates,
+            price_source=model.price_source,
+            as_of=as_of,
+        )
+        if priced
+        else None
+    )
+
     # Everything else: prices from the version's source, residuals against its
     # factor returns, specific risk with its parameters.
     if outside:
-        dates = [str(d) for d in model.factor_returns.index]
-        returns = load_returns(outside, dates=dates, price_source=model.price_source, as_of=as_of)
         exposures = holding_exposures([snapshots[s] for s in outside], universe)
         exposures = exposures.reindex(columns=cov_codes).fillna(0.0)
         estimated_sector = {s: has_estimated_sector(snapshots[s]) for s in outside}
@@ -534,6 +565,7 @@ def portfolio_factor_risk(
             disclosures.append(AUTO_FALLBACK_DISCLOSURE)
 
     by_symbol = {m.symbol: m for m in modeled}
+    stored_backtest = (model.validation_report or {}).get("backtest")
     return PortfolioFactorRiskReport(
         portfolio_id=portfolio_id,
         workspace_id=workspace_id,
@@ -592,4 +624,91 @@ def portfolio_factor_risk(
         unmodeled=unmodeled,
         low_confidence=low_confidence,
         disclosures=disclosures,
+        realized_volatility=_realized_volatility(
+            modeled,
+            cov,
+            returns.returns if returns is not None else None,
+            index=model.factor_returns.index,
+            modeled_volatility=decomposition.total_volatility,
+            half_life=float(params["covariance_half_life_days"]),
+            annualization=annualization,
+            min_observations=min_obs,
+        ),
+        backtest=(
+            RiskModelBacktestOut.model_validate(stored_backtest)
+            if stored_backtest is not None
+            else None
+        ),
+    )
+
+
+def _realized_volatility(
+    modeled: list[_Modeled],
+    cov: np.ndarray,
+    returns: pd.DataFrame | None,
+    *,
+    index: pd.Index,
+    modeled_volatility: float,
+    half_life: float,
+    annualization: int,
+    min_observations: int,
+) -> RealizedVolatilityOut:
+    """The modeled holdings' realized volatility at their weights (§29), on the
+    days every one of them has a return; no number below ``min_observations``
+    such days."""
+    symbols = [m.symbol for m in modeled]
+
+    def unavailable(days: int, detail: str) -> RealizedVolatilityOut:
+        return RealizedVolatilityOut(
+            ewma_volatility=None,
+            full_window_volatility=None,
+            half_life_days=half_life,
+            days_used=days,
+            modeled_volatility=modeled_volatility,
+            ratio=None,
+            full_window_ratio=None,
+            symbols=symbols,
+            disclosure=REALIZED_VOLATILITY_DISCLOSURE,
+            detail=detail,
+        )
+
+    if not modeled or returns is None:
+        return unavailable(0, "no modeled holdings")
+    frame = returns.reindex(columns=symbols)
+    frame.index = [str(d) for d in index]
+    days = int(frame.notna().all(axis=1).sum())
+    if days < min_observations:
+        return unavailable(
+            days,
+            f"{days} days on which every modeled holding has a return; "
+            f"at least {min_observations} needed",
+        )
+    try:
+        result = realized_vs_predicted(
+            [m.weight for m in modeled],
+            np.array([m.exposures for m in modeled]),
+            cov,
+            [m.specific_variance for m in modeled],
+            frame,
+            half_life=half_life,
+            annualization=annualization,
+        )
+    except ValueError as exc:  # informational: never takes the risk view down
+        return unavailable(days, str(exc))
+
+    def over(realized: float) -> float | None:
+        return modeled_volatility / realized if realized > 0 else None
+
+    return RealizedVolatilityOut(
+        ewma_volatility=result.realized_volatility_ewma,
+        full_window_volatility=result.realized_volatility_full,
+        half_life_days=half_life,
+        days_used=result.days_used,
+        first_date=result.first_date,
+        last_date=result.last_date,
+        modeled_volatility=modeled_volatility,
+        ratio=over(result.realized_volatility_ewma),
+        full_window_ratio=over(result.realized_volatility_full),
+        symbols=symbols,
+        disclosure=REALIZED_VOLATILITY_DISCLOSURE,
     )

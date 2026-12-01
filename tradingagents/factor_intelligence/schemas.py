@@ -251,6 +251,62 @@ class LowConfidenceHolding(BaseModel):
     detail: str | None = None
 
 
+class RealizedVolatilityOut(BaseModel):
+    """The modeled holdings' realized volatility (§29), at their current
+    weights, on the risk version's own window and price source."""
+
+    # EWMA with the covariance half-life (90 days), annualized
+    ewma_volatility: float | None
+    # plain sample volatility over every day used, annualized
+    full_window_volatility: float | None
+    half_life_days: float
+    days_used: int  # days on which every modeled holding has a return
+    first_date: str | None = None
+    last_date: str | None = None
+    modeled_volatility: float  # the report's total_volatility
+    # modeled_volatility / ewma_volatility (and / full_window_volatility)
+    ratio: float | None
+    full_window_ratio: float | None
+    symbols: list[str] = Field(default_factory=list)  # the modeled holdings
+    disclosure: str
+    detail: str | None = None  # why there is no number, when there is none
+
+
+class BacktestBookOut(BaseModel):
+    """One universe book of a risk version's stored backtest."""
+
+    book: str
+    description: str
+    names: int
+    predicted_volatility: float | None = None
+    realized_volatility_ewma: float | None = None
+    realized_volatility_full: float | None = None
+    days_used: int | None = None
+    first_date: str | None = None
+    last_date: str | None = None
+    ratio: float | None = None  # predicted / realized EWMA
+    full_window_ratio: float | None = None
+    passed: bool = Field(alias="pass")
+    detail: str | None = None
+
+    model_config = {"populate_by_name": True, "serialize_by_alias": True}
+
+
+class RiskModelBacktestOut(BaseModel):
+    """A risk version's stored §29 realized-vs-predicted report.
+    Informational: it never decides whether the version activates."""
+
+    passed: bool = Field(alias="pass")
+    informational: bool = True
+    band: list[float]
+    half_life_days: float | None = None
+    note: str | None = None
+    books: list[BacktestBookOut] = Field(default_factory=list)
+    error: str | None = None
+
+    model_config = {"populate_by_name": True, "serialize_by_alias": True}
+
+
 class PortfolioFactorRiskReport(BaseModel):
     """API response for a portfolio's factor risk decomposition (§14)."""
 
@@ -279,3 +335,7 @@ class PortfolioFactorRiskReport(BaseModel):
     unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
     low_confidence: list[LowConfidenceHolding] = Field(default_factory=list)
     disclosures: list[str] = Field(default_factory=list)
+    # §29: realized volatility of the modeled holdings, and the version's
+    # stored backtest (None for a version stored without one).
+    realized_volatility: RealizedVolatilityOut | None = None
+    backtest: RiskModelBacktestOut | None = None

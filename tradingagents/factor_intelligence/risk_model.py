@@ -31,6 +31,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from tradingagents.factor_intelligence.backtest import (
+    backtest_error_report,
+    backtest_parameters,
+    backtest_report,
+)
 from tradingagents.factor_intelligence.catalog import NEUTRALIZE, default_factor_definitions
 from tradingagents.factor_intelligence.covariance import (
     FactorCovarianceEstimate,
@@ -105,6 +110,7 @@ def risk_model_parameters(
     params.update(estimation_parameters())
     params.update(covariance_parameters())
     params.update(specific_risk_parameters())
+    params.update(backtest_parameters())
     params.update(
         {
             # Batch 1 exposures neutralize these factors (factor -> against).
@@ -335,6 +341,41 @@ def validate_estimate(
     return validate_risk_model(
         estimate.factor_returns, estimate.covariance, estimate.specific, thresholds
     )
+
+
+def backtest_estimate(estimate: RiskModelEstimate) -> dict[str, Any]:
+    """The §29 realized-vs-predicted report of an estimate (strict JSON), on
+    the universe's own returns over the version's window, with the stored
+    (PSD) covariance and the estimated specific variances.
+
+    Informational: it never raises. A backtest that fails to run is reported
+    with its error, and the version's activation does not depend on it.
+    """
+    try:
+        universe = estimate.universe
+        cov = estimate.covariance
+        codes = list(cov.factor_codes)
+        returns = estimate.history.returns.reindex(columns=list(universe.symbols))
+        returns.index = list(estimate.factor_returns.dates or returns.index)
+        specific = pd.Series(
+            {
+                s.symbol: s.specific_variance
+                for s in estimate.specific.securities
+                if s.status == "estimated" and s.specific_variance is not None
+            },
+            dtype=float,
+        )
+        return backtest_report(
+            exposures=universe.frame(),
+            market_caps=pd.Series(universe.market_caps, index=list(universe.symbols)),
+            factor_covariance=pd.DataFrame(estimate.covariance_matrix, index=codes, columns=codes),
+            specific_variances=specific,
+            returns=returns,
+            half_life=float(cov.parameters["covariance_half_life_days"]),
+            annualization=int(cov.parameters["annualization"]),
+        )
+    except Exception as exc:  # informational: a failure never blocks a version
+        return backtest_error_report(exc)
 
 
 def estimation_error_report(error: Exception) -> ValidationReport:

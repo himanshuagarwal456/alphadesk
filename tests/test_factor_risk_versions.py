@@ -177,6 +177,12 @@ def test_risk_version_records_its_parameters() -> None:
     assert p["illustrative"] is True
     assert p["fixed_fundamentals_disclosure"] == FIXED_EXPOSURES_DISCLOSURE
     assert p["exposure_neutralize"] == {"LIQUIDITY": "SIZE"} == NEUTRALIZE
+    assert p["backtest_band"] == [0.85, 1.15]
+    assert p["backtest_books"] == [
+        "cap_weighted_universe",
+        "equal_weighted_universe",
+        "top_10_equal_weighted",
+    ]
     live = risk_models.new_risk_model_version(DAY_2, "live").estimation_parameters
     assert live["price_source"] == "live" and live["illustrative"] is False
     json.dumps(p, allow_nan=False)
@@ -408,6 +414,77 @@ def test_a_new_date_activates_and_archives_the_previous_risk_version_only(
     assert estimate_calls == [DAY_1, DAY_2]
 
 
+def test_each_version_stores_its_backtest_with_its_validation_report(db: SessionFactory) -> None:
+    with db.session_scope() as session:
+        model = _service(session).ensure_risk_model(DAY_2)
+    with db.session_scope() as session:
+        report = FactorIntelligenceRepository(session).get_validation_report(model.id)
+    json.dumps(report, allow_nan=False)
+    # ``pass`` is the §23 verdict; the backtest sits beside the checks.
+    assert report["pass"] is True
+    assert {c["name"] for c in report["checks"]} >= {"covariance.min_eigenvalue"}
+    backtest = report["backtest"]
+    assert backtest["informational"] is True
+    assert backtest["band"] == [0.85, 1.15]
+    assert backtest["half_life_days"] == 90
+    assert backtest["error"] is None
+    books = {b["book"]: b for b in backtest["books"]}
+    assert list(books) == [
+        "cap_weighted_universe",
+        "equal_weighted_universe",
+        "top_10_equal_weighted",
+    ]
+    assert books["cap_weighted_universe"]["names"] == len(ESTIMATION_UNIVERSE)
+    assert books["equal_weighted_universe"]["names"] == len(ESTIMATION_UNIVERSE)
+    assert books["top_10_equal_weighted"]["names"] == 10
+    for b in books.values():
+        assert b["days_used"] == 504
+        assert b["pass"] is (0.85 <= b["ratio"] <= 1.15)
+        assert b["realized_volatility_ewma"] > 0 and b["realized_volatility_full"] > 0
+    # On the fixture prices the model is planted from, every book passes.
+    assert backtest["pass"] is True
+
+
+def test_a_forced_backtest_miss_still_activates(
+    db: SessionFactory, monkeypatch
+) -> None:
+    with db.session_scope() as session:
+        earlier = _service(session).ensure_risk_model(DAY_1)
+    real = risk_models.backtest_report
+
+    def unreachable_band(**kwargs):
+        return real(**kwargs, band=(5.0, 6.0))
+
+    monkeypatch.setattr(risk_models, "backtest_report", unreachable_band)
+    with db.session_scope() as session:
+        model = _service(session).ensure_risk_model(DAY_2)
+    assert model.status == ModelStatus.ACTIVE
+    with db.session_scope() as session:
+        repo = FactorIntelligenceRepository(session)
+        report = repo.get_validation_report(model.id)
+        assert report["pass"] is True
+        assert report["backtest"]["pass"] is False
+        assert all(b["pass"] is False for b in report["backtest"]["books"])
+        assert repo.get_active_model(risk_models.RISK_MODEL_NAME).id == model.id
+        assert repo.get_model(earlier.id).status == ModelStatus.ARCHIVED
+
+
+def test_a_backtest_that_raises_still_activates(db: SessionFactory, monkeypatch) -> None:
+    def broken(**_kwargs):
+        raise FloatingPointError("regime change")
+
+    monkeypatch.setattr(risk_models, "backtest_report", broken)
+    with db.session_scope() as session:
+        model = _service(session).ensure_risk_model(DAY_2)
+    assert model.status == ModelStatus.ACTIVE
+    with db.session_scope() as session:
+        report = FactorIntelligenceRepository(session).get_validation_report(model.id)
+    assert report["pass"] is True
+    assert report["backtest"]["pass"] is False
+    assert report["backtest"]["books"] == []
+    assert report["backtest"]["error"] == "FloatingPointError: regime change"
+
+
 def test_a_forced_validation_failure_leaves_the_previous_version_active(
     db: SessionFactory, estimate_calls, monkeypatch
 ) -> None:
@@ -555,6 +632,34 @@ def test_ensure_catalog_activates_1_1_0_over_a_stored_1_0_0_and_archives_it(
         assert svc.ensure_catalog(as_of="2026-11-30").id == current.id
         assert svc.ensure_catalog().id == current.id
         assert len(FactorIntelligenceRepository(session).list_models(MODEL_NAME)) == 2
+
+
+def test_ensure_catalog_skips_an_old_model_another_request_already_archived(
+    db: SessionFactory, monkeypatch
+) -> None:
+    """Two first requests both see 1.0.0 active: the one that archives it
+    second finds it already archived and goes on, instead of failing."""
+    with db.session_scope() as session:
+        old = FactorIntelligenceRepository(session).save_model(_batch1_1_0_0(DAY_1))
+    real = FactorIntelligenceRepository.list_models
+
+    def seen_before_the_other_request_archived_it(self, name=None):
+        models = real(self, name)
+        if name == MODEL_NAME:
+            # The other request archives 1.0.0 between our read and our write.
+            self.set_model_status(old.id, ModelStatus.ACTIVE, ModelStatus.ARCHIVED)
+        return models
+
+    monkeypatch.setattr(
+        FactorIntelligenceRepository, "list_models", seen_before_the_other_request_archived_it
+    )
+    with db.session_scope() as session:
+        current = _service(session).ensure_catalog(as_of=DAY_2)
+    assert current.version == MODEL_VERSION and current.status == ModelStatus.ACTIVE
+    with db.session_scope() as session:
+        repo = FactorIntelligenceRepository(session)
+        assert repo.get_model(old.id).status == ModelStatus.ARCHIVED
+        assert repo.get_active_model(MODEL_NAME).id == current.id
 
 
 def test_factor_exposures_reports_the_1_1_0_model_on_a_db_holding_1_0_0(

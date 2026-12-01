@@ -37,6 +37,7 @@ from tradingagents.factor_intelligence.portfolio_risk import (
     ILLUSTRATIVE_DISCLOSURE,
     LIMITATIONS_DISCLOSURES,
     NO_PRICES,
+    REALIZED_VOLATILITY_DISCLOSURE,
     RETURNS_BASED_EXPOSURES_DISCLOSURE,
     SECTOR_NOT_ESTIMATED,
     SYNTHETIC_FUNDAMENTALS,
@@ -242,6 +243,37 @@ def test_factor_risk_on_fixture_prices_reconciles_and_lists_every_holding(
     assert RETURNS_BASED_EXPOSURES_DISCLOSURE in disclosures
     assert any(d.startswith("Illustrative: synthetic prices") for d in disclosures)
 
+    # §29: realized volatility of the modeled holdings, at the same weights,
+    # on the version's window, and the version's stored backtest.
+    realized = r["realized_volatility"]
+    assert set(realized["symbols"]) == set(modeled)
+    assert realized["half_life_days"] == 90
+    assert realized["modeled_volatility"] == pytest.approx(vol, abs=1e-15)
+    # ACMEX and SPY have the full window; every modeled holding has a return
+    # on each of its 504 days.
+    assert realized["days_used"] == 504
+    assert realized["first_date"] < realized["last_date"] <= BOOK_DATE
+    assert realized["ewma_volatility"] > 0 and realized["full_window_volatility"] > 0
+    assert realized["ratio"] == pytest.approx(vol / realized["ewma_volatility"])
+    assert realized["full_window_ratio"] == pytest.approx(
+        vol / realized["full_window_volatility"]
+    )
+    assert 0.85 <= realized["ratio"] <= 1.15
+    assert realized["disclosure"] == REALIZED_VOLATILITY_DISCLOSURE
+    assert "historical" in realized["disclosure"]
+    assert "modeled holdings only" in realized["disclosure"]
+    assert realized["detail"] is None
+    backtest = r["backtest"]
+    assert backtest["informational"] is True and backtest["band"] == [0.85, 1.15]
+    assert [b["book"] for b in backtest["books"]] == [
+        "cap_weighted_universe",
+        "equal_weighted_universe",
+        "top_10_equal_weighted",
+    ]
+    with factory.session_scope() as session:
+        stored_report = FactorIntelligenceRepository(session).get_validation_report(version["id"])
+    assert backtest == stored_report["backtest"]
+
     # A second request reuses the version: no estimation, same numbers.
     again = client.get("/v1/portfolios/current/factor-risk", headers=headers)
     assert again.status_code == 200, again.text
@@ -368,6 +400,17 @@ def _own_diagonal_covariance(frame, **kw):
     )
 
 
+def _use_old_target(patch: pytest.MonkeyPatch) -> None:
+    """Build risk versions as before the target changed: covariance shrunk
+    toward its own diagonal, recorded on the version (so a new version id)."""
+    patch.setattr(
+        risk_models,
+        "covariance_parameters",
+        lambda: {**covariance_parameters(), "covariance_shrinkage_target": "own diagonal"},
+    )
+    patch.setattr(risk_models, "estimate_factor_covariance", _own_diagonal_covariance)
+
+
 def test_factor_risk_builds_a_new_version_over_one_stored_under_the_old_target(
     api, estimate_calls
 ) -> None:
@@ -376,12 +419,7 @@ def test_factor_risk_builds_a_new_version_over_one_stored_under_the_old_target(
 
     # A version for the book's date stored under the old own-diagonal target.
     with pytest.MonkeyPatch.context() as old:
-        old.setattr(
-            risk_models,
-            "covariance_parameters",
-            lambda: {**covariance_parameters(), "covariance_shrinkage_target": "own diagonal"},
-        )
-        old.setattr(risk_models, "estimate_factor_covariance", _own_diagonal_covariance)
+        _use_old_target(old)
         with factory.session_scope() as session:
             stale = FactorIntelligenceService(session, workspace_id="x").ensure_risk_model(
                 BOOK_DATE
@@ -415,6 +453,89 @@ def test_factor_risk_builds_a_new_version_over_one_stored_under_the_old_target(
     again = client.get("/v1/portfolios/current/factor-risk", headers=_headers())
     assert again.json()["model_version"]["id"] == current_id
     assert estimate_calls == [BOOK_DATE, BOOK_DATE]
+
+
+def _save_book(client, workspace: str, positions: list[tuple[str, float]]) -> None:
+    saved = client.post(
+        "/v1/portfolios",
+        headers=_headers(workspace),
+        json={
+            "activate": True,
+            "portfolio": {
+                "as_of": BOOK_DATE,
+                "base_currency": "USD",
+                "cash": 10000,
+                "positions": [
+                    {"symbol": s, "quantity": q, "current_price": 100} for s, q in positions
+                ],
+            },
+        },
+    )
+    assert saved.status_code in {200, 201}, saved.text
+
+
+def test_planted_correlated_factors_route_vol_tracks_realized_and_the_old_target_misses(
+    api, monkeypatch
+) -> None:
+    """The brief's check (§29). With live-sized SIZE/LIQUIDITY returns
+    correlated 0.9 planted, a long book and a sector long/short book model
+    within 15% of their realized EWMA-90 volatility. Under the old
+    own-diagonal covariance target the long/short book, hedged across
+    correlated sector factors, reads more than 15% high."""
+    monkeypatch.setattr(
+        prices,
+        "synthetic_returns",
+        functools.partial(
+            prices.synthetic_returns, size_liquidity=prices.CorrelatedSizeLiquidity()
+        ),
+    )
+    client, _ = api
+    long_book = [(s, 25) for s in ("AAPL", "MSFT", "NVDA", "GOOGL")]
+    # Long Real Estate, short Basic Materials, dollar-neutral.
+    long_short = [(s, 10) for s in ("PLD", "AMT", "EQIX", "SPG", "O")] + [
+        (s, -10) for s in ("LIN", "SHW", "APD", "FCX", "NEM")
+    ]
+    _save_book(client, "ws_long", long_book)
+    _save_book(client, "ws_long_short", long_short)
+
+    def risk(workspace: str) -> dict:
+        resp = client.get("/v1/portfolios/current/factor-risk", headers=_headers(workspace))
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    current = {ws: risk(ws) for ws in ("ws_long", "ws_long_short")}
+    for body in current.values():
+        realized = body["realized_volatility"]
+        assert realized["half_life_days"] == 90 and realized["days_used"] == 504
+        assert realized["modeled_volatility"] == body["total_volatility"]
+        assert body["total_volatility"] == pytest.approx(
+            realized["ewma_volatility"], rel=0.15
+        ), body["model_version"]["id"]
+        assert 0.85 <= realized["ratio"] <= 1.15
+        assert body["backtest"]["pass"] is True
+    assert current["ws_long"]["model_version"]["id"] == current["ws_long_short"][
+        "model_version"
+    ]["id"]
+
+    with pytest.MonkeyPatch.context() as patch:
+        _use_old_target(patch)
+        old = {ws: risk(ws) for ws in ("ws_long", "ws_long_short")}
+    assert old["ws_long"]["model_version"]["id"] != current["ws_long"]["model_version"]["id"]
+    assert (
+        old["ws_long"]["model_version"]["parameters"]["covariance_shrinkage_target"]
+        == "own diagonal"
+    )
+    for ws in old:
+        # Same prices, same weights: the same realized volatility.
+        assert old[ws]["realized_volatility"]["ewma_volatility"] == pytest.approx(
+            current[ws]["realized_volatility"]["ewma_volatility"], rel=1e-12
+        )
+    # The long/short book misses under the old target: it bites.
+    assert old["ws_long_short"]["realized_volatility"]["ratio"] > 1.15
+    assert (
+        old["ws_long_short"]["total_volatility"]
+        > current["ws_long_short"]["total_volatility"]
+    )
 
 
 def test_factor_exposures_ignores_a_risk_version_id(api) -> None:
@@ -642,13 +763,22 @@ def test_a_holding_whose_live_fetch_fails_is_unmodeled_never_synthetic(stored) -
         portfolio_id="current",
         load_returns=live_loader,
     )
-    # Only the holding outside the universe is fetched, from the version's source.
-    assert calls == [(("ACMEX",), model.price_source)]
+    # The holdings are fetched once, from the version's source.
+    assert calls == [(("AAPL", "ACMEX"), model.price_source)]
+    # A universe name's model does not depend on its fetch; the outside name
+    # with no prices is unmodeled.
     assert [h.symbol for h in report.holding_contributions] == ["AAPL"]
     (u,) = report.unmodeled
     assert (u.symbol, u.reason) == ("ACMEX", NO_PRICES)
     assert u.weight == pytest.approx(400.0 / 2500.0)
     assert report.coverage == pytest.approx(2000.0 / 2400.0)
+    # With no returns for AAPL either, there is no realized number, and it says why.
+    realized = report.realized_volatility
+    assert realized.ewma_volatility is None and realized.ratio is None
+    assert realized.days_used == 0
+    assert realized.symbols == ["AAPL"]
+    assert "at least 60 needed" in realized.detail
+    assert report.total_volatility > 0
 
 
 def test_load_holding_returns_live_lands_returns_on_the_models_dates(monkeypatch) -> None:

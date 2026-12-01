@@ -1100,6 +1100,22 @@ open or was bent:
 - **ETFs and unclassified holdings** have no sector factor: they are modeled
   through market and style exposures estimated from their own returns, and
   flagged low-confidence.
+- **Realized vs predicted (§29 backtest).** `backtest.realized_vs_predicted`
+  takes a book's weights, exposures, the factor covariance, specific
+  variances and the holdings' daily returns, and returns predicted volatility,
+  realized volatility (EWMA at the covariance half-life, 90 days, measured as
+  the covariance is, and over the full window), the days used (days on which
+  every holding has a return) and predicted / realized. Each risk version
+  stores a backtest report in its validation report, next to the §23 checks:
+  the ratio for the cap-weighted universe, the equal-weighted universe and the
+  10 largest names equal-weighted, each flagged against 0.85–1.15. It is
+  informational: `pass` on the validation report stays the §23 verdict, so a
+  miss (or a backtest that fails to run, recorded with its error) never stops
+  a version from activating, and a market regime change cannot take the risk
+  view down. The band and books are recorded on the version. The factor-risk
+  route adds `realized_volatility` for the modeled holdings (same weights, the
+  version's window and price source; no number below 60 common days, with the
+  reason) and `backtest`, the version's stored report.
 
 Known limits: on fixture prices MARKET and LOW_VOLATILITY are separated
 poorly (estimated vs planted factor returns correlate 0.73 and 0.52; their
@@ -1108,7 +1124,11 @@ illustrative label says the split among style factors is not reliable. On live
 prices (2026-11-30) LIQUIDITY is at most about 1% of the risk of the four books
 checked (it was up to 50% of a large-cap book before neutralization), and
 total volatility reads 1.01–1.13× the realized EWMA-90 volatility of the same
-weights. The MARKET/LOW_VOLATILITY overlap still shows in an index fund's
+weights (`realized_volatility.ratio`); the version's backtest reads 1.03–1.05×
+for its three universe books. On fixture prices the old own-diagonal
+covariance target over-predicts a sector long/short book only modestly (about
+1.21× against 1.11× now), because the planted sector factors correlate about
+0.7. The MARKET/LOW_VOLATILITY overlap still shows in an index fund's
 returns-based exposures: an SPY-only book puts about 41% of its risk on
 LOW_VOLATILITY.
 

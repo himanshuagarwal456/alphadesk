@@ -103,6 +103,15 @@ remains `tradingagents` for backward compatibility.
   factor-risk alike, so large-cap books no longer show large, opposite-signed
   Size and Liquidity risk. The Batch 1 model moves to 1.1.0; an existing
   database archives its 1.0.0 model and activates 1.1.0 on first use.
+- **Factor risk: realized vs predicted volatility (§29).**
+  `GET /v1/portfolios/current/factor-risk` adds `realized_volatility` (the
+  modeled holdings' EWMA-90 and full-window realized volatility at the same
+  weights, the days used and the modeled total over each, with a disclosure
+  that it is historical and covers modeled holdings only) and `backtest`, the
+  risk version's stored realized-vs-predicted report for three universe
+  books, flagged against 0.85–1.15. The backtest is informational and never
+  stops a version from activating; risk versions get a new id and are rebuilt
+  on the next request. Existing fields are unchanged.
 
 ## [0.3.1] — 2026-07-05
 

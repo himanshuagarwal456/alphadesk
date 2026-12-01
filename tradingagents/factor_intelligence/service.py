@@ -123,7 +123,13 @@ class FactorIntelligenceService:
             return stored
         for model in self._repo.list_models(MODEL_NAME):
             if model.status == ModelStatus.ACTIVE and model.id != stored.id:
-                self._repo.set_model_status(model.id or "", ModelStatus.ACTIVE, ModelStatus.ARCHIVED)
+                try:
+                    self._repo.set_model_status(
+                        model.id or "", ModelStatus.ACTIVE, ModelStatus.ARCHIVED
+                    )
+                except ValueError:
+                    # Another request archived it first (compare-and-set): done.
+                    continue
                 logger.info("Batch 1 model %s archived; %s is active", model.id, stored.id)
         return stored
 
@@ -330,6 +336,9 @@ class FactorIntelligenceService:
         self._repo.set_model_status(vid, ModelStatus.BUILDING, ModelStatus.VALIDATING)
 
         report = risk_models.validate_estimate(estimate).to_json_dict()
+        # §29 realized vs predicted, stored with the §23 report. Informational:
+        # ``pass`` stays the §23 verdict, so a backtest miss never fails a version.
+        report["backtest"] = risk_models.backtest_estimate(estimate)
         self._repo.save_validation_report(vid, report)
         if not report["pass"]:
             failed = self._repo.set_model_status(vid, ModelStatus.VALIDATING, ModelStatus.FAILED)
