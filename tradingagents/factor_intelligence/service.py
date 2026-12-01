@@ -1,5 +1,5 @@
 """Portfolio Factor Intelligence application service (Batch 1 exposures,
-Batch 2 risk models, Batch 3 active risk)."""
+Batch 2 risk models, Batch 3 active risk and realized attribution)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from tradingagents.factor_intelligence import (
     active_risk,
+    attribution,
     portfolio_risk,
     prices,
     risk_model as risk_models,
@@ -35,6 +36,7 @@ from tradingagents.factor_intelligence.schemas import (
     FactorModelVersion,
     ModelStatus,
     PortfolioActiveRiskReport,
+    PortfolioFactorAttributionReport,
     PortfolioFactorExposureReport,
     PortfolioFactorRiskReport,
     SecurityFactorExposure,
@@ -417,6 +419,67 @@ class FactorIntelligenceService:
         return active_risk.portfolio_active_risk(
             book,
             self.load_risk_model(version.id or ""),
+            workspace_id=self._workspace_id,
+            portfolio_id=snapshot_id,
+            benchmark_id=benchmark_id,
+            requested_source=prices.resolve_price_source(price_source),
+        )
+
+    def _dated_snapshots(
+        self, snapshot_id: str, book: Portfolio, day: str
+    ) -> list[attribution.DatedSnapshot]:
+        """The book's dated snapshots up to ``day`` (the current book's date),
+        one per date, oldest first. The current book stands for its date; on
+        another date the snapshot saved last does. A snapshot whose date is not
+        YYYY-MM-DD is skipped."""
+        by_date: dict[str, attribution.DatedSnapshot] = {}
+        for sid, as_of, portfolio in PortfolioRepository(self._session).list_dated(
+            self._workspace_id
+        ):
+            try:
+                as_of = date.fromisoformat(as_of).isoformat()
+            except ValueError:
+                continue
+            if as_of <= day:
+                by_date[as_of] = attribution.DatedSnapshot(sid, as_of, portfolio)
+        by_date[day] = attribution.DatedSnapshot(snapshot_id, day, book, current=True)
+        return [by_date[d] for d in sorted(by_date)]
+
+    def analyze_current_portfolio_attribution(
+        self,
+        *,
+        price_source: str | None = None,
+        benchmark_id: str = active_risk.DEFAULT_BENCHMARK_ID,
+        period: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> PortfolioFactorAttributionReport:
+        """Realized factor attribution (§16) of the current book over a period
+        of the risk version for the book's date (found as
+        ``analyze_current_portfolio_risk`` finds it), with weights from the
+        workspace's dated snapshots, against ``benchmark_id``.
+
+        Raises ``active_risk.UnknownBenchmarkError`` for an unknown benchmark
+        (before any version is built), ``attribution.AttributionError`` for a
+        period the version's window cannot serve, and otherwise what
+        ``analyze_current_portfolio_risk`` raises.
+        """
+        active_risk.check_benchmark_id(benchmark_id)
+        snapshot_id, book = self._current_book()
+        day = book.as_of or date.today().isoformat()
+        version = self.ensure_risk_model(day, source=price_source)
+        model = self.load_risk_model(version.id or "")
+        resolved = attribution.resolve_period(
+            [str(d) for d in model.factor_returns.index],
+            anchor=version.data_cutoff,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        return attribution.portfolio_factor_attribution(
+            self._dated_snapshots(snapshot_id, book, day),
+            model,
+            resolved,
             workspace_id=self._workspace_id,
             portfolio_id=snapshot_id,
             benchmark_id=benchmark_id,

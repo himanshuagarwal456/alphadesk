@@ -432,3 +432,111 @@ class PortfolioActiveRiskReport(BaseModel):
     benchmark_unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
     low_confidence: list[LowConfidenceHolding] = Field(default_factory=list)
     disclosures: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# Batch 3: realized factor attribution (§16), served by
+# GET /v1/portfolios/current/factor-attribution. Returns are fractions of NAV
+# (0.01 = 1%), daily or compounded over the period; never annualized.
+
+
+class AttributionPeriodOut(BaseModel):
+    """The period attributed and the risk version's factor-return window."""
+
+    kind: str  # "mtd" | "qtd" | "ytd" | "custom"
+    start_date: str  # as requested (mtd/qtd/ytd: the period's first calendar day)
+    end_date: str
+    first_day: str  # the first and last trading days attributed
+    last_day: str
+    trading_days: int
+    anchor_date: str  # the version's data cutoff, which mtd/qtd/ytd count back from
+    window_first_date: str
+    window_last_date: str
+
+
+class AttributionFactorOut(BaseModel):
+    factor_id: str
+    factor_code: str
+    factor_name: str
+    # The leg's exposure averaged over the period's days (constant when one set
+    # of weights covers the period); for the active leg, book minus benchmark.
+    exposure: float
+    contribution: float  # linked over the period
+
+
+class AttributionTotalsOut(BaseModel):
+    """One leg's period totals, Carino-linked, so
+    factor_total + specific + residual = realized."""
+
+    realized: float  # compounded return over the period (active: book - benchmark)
+    factor_total: float
+    specific: float
+    explained: float  # factor_total + specific
+    residual: float  # realized - explained (unmodeled holdings, missing data)
+    factors: list[AttributionFactorOut] = Field(default_factory=list)
+    reconciliation_residual: float  # (factor_total + specific + residual) - realized
+
+
+class AttributionDayLegOut(BaseModel):
+    realized: float
+    factor_total: float
+    specific: float
+    explained: float
+    residual: float
+    factors: dict[str, float] = Field(default_factory=dict)  # factor code -> contribution
+
+
+class AttributionDayOut(BaseModel):
+    date: str
+    snapshot_id: str  # whose weights the book held that day
+    book: AttributionDayLegOut
+    benchmark: AttributionDayLegOut
+    active: AttributionDayLegOut
+
+
+class AttributionSnapshotOut(BaseModel):
+    """A dated snapshot of the book whose weights were held over some days."""
+
+    snapshot_id: str
+    as_of: str
+    first_day: str  # the first and last period days its weights were held
+    last_day: str
+    days: int
+    # Of ``days``, those before this snapshot's own date: it is the earliest
+    # snapshot, and its weights stand in for the book before it existed.
+    days_before_as_of: int
+    current: bool  # the workspace's current book
+    nav: float
+    cash_weight: float
+    coverage: float
+    unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+
+
+class PortfolioFactorAttributionReport(BaseModel):
+    """API response for a book's realized factor attribution (§16)."""
+
+    portfolio_id: str
+    workspace_id: str
+    effective_date: str
+    label: str
+    model_version: RiskModelVersionSummary
+    price_source: str
+    illustrative: bool
+    units: str = "return"
+    linking: str = "carino"
+    period: AttributionPeriodOut
+    book: AttributionTotalsOut
+    benchmark: BenchmarkOut
+    benchmark_attribution: AttributionTotalsOut
+    active: AttributionTotalsOut  # book - benchmark, bucket by bucket
+    daily: list[AttributionDayOut] = Field(default_factory=list)
+    snapshots: list[AttributionSnapshotOut] = Field(default_factory=list)
+    # Days whose weights came from a later snapshot (before the earliest one).
+    days_using_later_snapshot: int
+    # The book's coverage by gross weight, averaged over the period's days.
+    coverage: float
+    unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+    low_confidence: list[LowConfidenceHolding] = Field(default_factory=list)
+    benchmark_coverage: float
+    benchmark_unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+    disclosures: list[str] = Field(default_factory=list)

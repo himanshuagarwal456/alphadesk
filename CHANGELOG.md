@@ -125,6 +125,20 @@ remains `tradingagents` for backward compatibility.
   the same risk version. An unknown `benchmark_id` is 422. The modeled-book
   step (`portfolio_risk.model_book`) is now shared by factor-risk and
   active-risk; factor-risk responses are unchanged.
+- **Realized factor attribution (Factor Intelligence Batch 3, §16).**
+  `GET /v1/portfolios/current/factor-attribution` (query `period` =
+  `mtd` | `qtd` | `ytd` | `custom`, `start_date`, `end_date`, `benchmark_id`,
+  `price_source`) splits the current book's realized return over a period
+  into contribution by factor, specific, explained and unexplained residual,
+  per day and Carino-linked over the period, so factor + specific + residual
+  equals the compounded return. The same for the `us-large-cap-proxy-50`
+  benchmark, and active = book − benchmark per bucket. Periods count back from
+  the risk version's data cutoff and must lie in its ~2-year factor-return
+  window (else 422, naming the window). Weights per day come from the
+  workspace's dated portfolio snapshots, each held until the next (days before
+  the first use the earliest), and the response lists the snapshots used.
+  Labeled "Realized attribution: what explained past returns, not predicted
+  risk". Computed on request; nothing new is stored.
 
 ## [0.3.1] — 2026-07-05
 

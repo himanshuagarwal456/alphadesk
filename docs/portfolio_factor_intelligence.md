@@ -1164,6 +1164,21 @@ As built so far:
   counts against active coverage. `GET /v1/portfolios/current/active-risk`
   finds the risk version as factor-risk does (by the book's date and price
   source).
+- **Realized attribution.** `attribution.py`. Per day, at the weights the book
+  held: book return Σ wᵢ rᵢ over priced holdings (cash 0, a missing return 0);
+  factor contribution = book exposure × that day's factor return; specific =
+  Σ wᵢ uᵢ over modeled holdings' residuals; unexplained residual = book −
+  factor − specific (unmodeled holdings, missing factor or holding returns).
+  Days are Carino log-linked, so period contributions sum exactly to the
+  compounded return. Exposures are the version's, held fixed over the period
+  (disclosed). Weights come from the workspace's dated snapshots: the latest
+  on or before each day, rebalanced daily to its weights until the next; days
+  before the earliest snapshot use its weights, and the response counts them.
+  The benchmark leg holds the benchmark's weights; active = book − benchmark,
+  bucket by bucket. Periods: MTD, QTD, YTD from the version's data cutoff, or
+  custom dates, inside the version's factor-return window.
+  `GET /v1/portfolios/current/factor-attribution` serves it; nothing is
+  stored.
 
 ### Batch 4 — Stress and Intelligence
 
