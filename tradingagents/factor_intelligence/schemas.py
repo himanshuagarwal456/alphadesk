@@ -339,3 +339,96 @@ class PortfolioFactorRiskReport(BaseModel):
     # stored backtest (None for a version stored without one).
     realized_volatility: RealizedVolatilityOut | None = None
     backtest: RiskModelBacktestOut | None = None
+
+
+# --------------------------------------------------------------------------
+# Batch 3: active risk against a benchmark (§15), served by
+# GET /v1/portfolios/current/active-risk. Annualized like factor risk.
+
+
+class BenchmarkWeightOut(BaseModel):
+    symbol: str
+    weight: float
+    market_cap: float
+
+
+class BenchmarkOut(BaseModel):
+    """The benchmark active risk is measured against: a proxy built from the
+    risk model's estimation universe, never an ETF or a real index."""
+
+    id: str
+    label: str
+    description: str
+    constituent_count: int
+    weighting: str = "market_cap"
+    weights: list[BenchmarkWeightOut] = Field(default_factory=list)
+    disclosure: str
+
+
+class ActiveFactorExposureOut(BaseModel):
+    factor_id: str
+    factor_code: str
+    factor_name: str
+    book_exposure: float
+    benchmark_exposure: float
+    active_exposure: float  # book - benchmark
+    marginal_risk: float
+    component_risk: float
+    percentage_of_tracking_error: float
+
+
+class ActiveSpecificContributionOut(BaseModel):
+    variance: float
+    component_risk: float
+    percentage_of_tracking_error: float
+
+
+class ActiveHoldingContribution(BaseModel):
+    symbol: str
+    portfolio_weight: float  # the book's (0 for a benchmark name not held)
+    benchmark_weight: float  # 0 for a name outside the benchmark
+    active_weight: float  # portfolio - benchmark
+    marginal_risk: float
+    component_risk: float
+    percentage_of_tracking_error: float
+    held: bool
+    in_benchmark: bool
+    in_estimation_universe: bool
+    exposure_method: str
+
+
+class PortfolioActiveRiskReport(BaseModel):
+    """API response for a portfolio's active risk against a benchmark (§15)."""
+
+    portfolio_id: str
+    workspace_id: str
+    effective_date: str
+    model_version: RiskModelVersionSummary
+    price_source: str
+    illustrative: bool
+    units: str = "annualized"
+    benchmark: BenchmarkOut
+    nav: float
+    cash_weight: float
+    tracking_error: float  # predicted, annualized volatility of book - benchmark
+    tracking_variance: float
+    factor_variance: float
+    specific_variance: float
+    factor_variance_share: float
+    specific_variance_share: float
+    coverage: float  # the book's, by gross weight (as factor-risk)
+    active_coverage: float  # by gross active weight
+    benchmark_coverage: float  # benchmark weight the model covers
+    reconciliation_residual: float
+    reconciliation_tolerance: float
+    reconciled: bool
+    factor_contributions: list[ActiveFactorExposureOut] = Field(default_factory=list)
+    specific_contribution: ActiveSpecificContributionOut
+    holding_contributions: list[ActiveHoldingContribution] = Field(default_factory=list)
+    # The holdings with the largest |component| of tracking error, largest first.
+    top_contributors: list[ActiveHoldingContribution] = Field(default_factory=list)
+    unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+    # Benchmark names the risk version has no estimate for (weight: benchmark's).
+    benchmark_unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+    low_confidence: list[LowConfidenceHolding] = Field(default_factory=list)
+    disclosures: list[str] = Field(default_factory=list)

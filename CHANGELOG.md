@@ -112,6 +112,19 @@ remains `tradingagents` for backward compatibility.
   books, flagged against 0.85–1.15. The backtest is informational and never
   stops a version from activating; risk versions get a new id and are rebuilt
   on the next request. Existing fields are unchanged.
+- **Active risk against a benchmark (Factor Intelligence Batch 3, §15).**
+  `GET /v1/portfolios/current/active-risk` (query `price_source`,
+  `benchmark_id`) measures the current book against `us-large-cap-proxy-50`,
+  "US large-cap proxy (50 stocks)": the risk model's 50-stock estimation
+  universe weighted by its stored market caps (a proxy, not SPY or live index
+  weights). It returns active weights over the union of book and benchmark
+  names, book / benchmark / active factor exposures, tracking error split into
+  factor and specific parts and by factor and holding (reconciling within
+  1e-6), the top holdings driving it, and the model version, coverage,
+  unmodeled and low-confidence lists and disclosures factor-risk carries, from
+  the same risk version. An unknown `benchmark_id` is 422. The modeled-book
+  step (`portfolio_risk.model_book`) is now shared by factor-risk and
+  active-risk; factor-risk responses are unchanged.
 
 ## [0.3.1] — 2026-07-05
 

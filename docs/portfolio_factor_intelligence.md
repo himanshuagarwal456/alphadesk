@@ -1141,6 +1141,30 @@ Implement:
 3. Realized factor attribution
 4. Factor and holding drill-down UI
 
+As built so far:
+
+- **Modeled book.** `portfolio_risk.model_book` scores a book against a stored
+  risk version once: weights, exposures and the method that gave them, specific
+  risk, daily returns and residuals on the version's dates, unmodeled and
+  low-confidence holdings, and disclosures. Factor risk and active risk (and
+  the attribution, stress and drill-down views to come) all start from it, so
+  they agree on which holdings are modeled and why.
+- **Benchmark.** One fixed benchmark, `us-large-cap-proxy-50`, labeled "US
+  large-cap proxy (50 stocks)": the 50-name estimation universe weighted by
+  the market caps stored with its fixture fundamentals (the weights the
+  returns-based exposures' market move uses). It is a proxy: weights from
+  stored market caps, not live index weights; not SPY. No ETF ticker, no real
+  index constituents, no benchmark table.
+- **Active risk.** Active weights are book minus benchmark over the union of
+  their names (a benchmark name not held is minus its benchmark weight; a
+  holding outside the benchmark keeps its book weight; cash is a net
+  underweight). Tracking error is `decompose_portfolio_risk` on the active
+  weights, with the same reconciliation rule as total risk. A benchmark name
+  the version has no estimate for is listed in `benchmark_unmodeled` and
+  counts against active coverage. `GET /v1/portfolios/current/active-risk`
+  finds the risk version as factor-risk does (by the book's date and price
+  source).
+
 ### Batch 4 — Stress and Intelligence
 
 Implement:

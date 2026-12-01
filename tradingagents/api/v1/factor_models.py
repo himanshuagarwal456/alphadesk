@@ -1,4 +1,5 @@
-"""Factor model, portfolio factor-exposure (Batch 1) and factor-risk (Batch 2) APIs."""
+"""Factor model, portfolio factor-exposure (Batch 1), factor-risk (Batch 2) and
+active-risk (Batch 3) APIs."""
 
 from __future__ import annotations
 
@@ -8,10 +9,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from tradingagents.api.deps import get_db_session, get_workspace_id
+from tradingagents.factor_intelligence.active_risk import (
+    DEFAULT_BENCHMARK_ID,
+    UnknownBenchmarkError,
+)
 from tradingagents.factor_intelligence.portfolio_risk import BookNotWeightableError
 from tradingagents.factor_intelligence.schemas import (
     FactorDefinition,
     FactorModelVersion,
+    PortfolioActiveRiskReport,
     PortfolioFactorExposureReport,
     PortfolioFactorRiskReport,
 )
@@ -75,6 +81,14 @@ def current_factor_exposures(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+_PRICE_SOURCE_DESCRIPTION = (
+    "Prices for the risk model: auto (live, falling back to illustrative "
+    "fixture prices), live or fixture. Default: ALPHADESK_FACTOR_PRICE_SOURCE, "
+    "else auto. Under auto a fixture version already built for the date is "
+    "reused; pass live to estimate that date on live prices."
+)
+
+
 @portfolio_factors_router.get(
     "/current/factor-risk",
     response_model=PortfolioFactorRiskReport,
@@ -83,20 +97,54 @@ def current_factor_risk(
     workspace_id: str = Depends(get_workspace_id),
     session: Session = Depends(get_db_session),
     price_source: Literal["auto", "live", "fixture"] | None = Query(
-        default=None,
-        description=(
-            "Prices for the risk model: auto (live, falling back to illustrative "
-            "fixture prices), live or fixture. Default: ALPHADESK_FACTOR_PRICE_SOURCE, "
-            "else auto. Under auto a fixture version already built for the date is "
-            "reused; pass live to estimate that date on live prices."
-        ),
+        default=None, description=_PRICE_SOURCE_DESCRIPTION
     ),
 ) -> PortfolioFactorRiskReport:
     """Factor risk of the current book (§14) with the risk version for the
     book's date, estimated on demand the first time and reused after."""
     service = FactorIntelligenceService(session, workspace_id=workspace_id)
+    return _risk_errors_to_http(
+        session, lambda: service.analyze_current_portfolio_risk(price_source=price_source)
+    )
+
+
+@portfolio_factors_router.get(
+    "/current/active-risk",
+    response_model=PortfolioActiveRiskReport,
+)
+def current_active_risk(
+    workspace_id: str = Depends(get_workspace_id),
+    session: Session = Depends(get_db_session),
+    price_source: Literal["auto", "live", "fixture"] | None = Query(
+        default=None, description=_PRICE_SOURCE_DESCRIPTION
+    ),
+    benchmark_id: str = Query(
+        default=DEFAULT_BENCHMARK_ID,
+        description=(
+            "The benchmark: us-large-cap-proxy-50, the risk model's 50-stock "
+            "estimation universe weighted by its stored market caps (a proxy, "
+            "not SPY). The only one."
+        ),
+    ),
+) -> PortfolioActiveRiskReport:
+    """Active risk and tracking error of the current book against a benchmark
+    (§15), with the same risk version factor-risk uses for the book's date."""
+    service = FactorIntelligenceService(session, workspace_id=workspace_id)
     try:
-        return service.analyze_current_portfolio_risk(price_source=price_source)
+        return _risk_errors_to_http(
+            session,
+            lambda: service.analyze_current_portfolio_active_risk(
+                price_source=price_source, benchmark_id=benchmark_id
+            ),
+        )
+    except UnknownBenchmarkError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _risk_errors_to_http(session: Session, call):
+    """Run a risk-model analysis, mapping its errors to HTTP errors."""
+    try:
+        return call()
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc.args[0])) from exc
     except RiskModelValidationError as exc:

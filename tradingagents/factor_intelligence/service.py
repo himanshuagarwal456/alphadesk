@@ -1,5 +1,5 @@
 """Portfolio Factor Intelligence application service (Batch 1 exposures,
-Batch 2 risk models)."""
+Batch 2 risk models, Batch 3 active risk)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from typing import Any
 import pandas as pd
 from sqlalchemy.orm import Session
 
-from tradingagents.factor_intelligence import portfolio_risk, prices, risk_model as risk_models
+from tradingagents.factor_intelligence import (
+    active_risk,
+    portfolio_risk,
+    prices,
+    risk_model as risk_models,
+)
 from tradingagents.factor_intelligence.catalog import (
     MODEL_NAME,
     active_model_version,
@@ -29,6 +34,7 @@ from tradingagents.factor_intelligence.schemas import (
     FactorDefinition,
     FactorModelVersion,
     ModelStatus,
+    PortfolioActiveRiskReport,
     PortfolioFactorExposureReport,
     PortfolioFactorRiskReport,
     SecurityFactorExposure,
@@ -387,6 +393,33 @@ class FactorIntelligenceService:
             self.load_risk_model(version.id or ""),
             workspace_id=self._workspace_id,
             portfolio_id=snapshot_id,
+            requested_source=prices.resolve_price_source(price_source),
+        )
+
+    def analyze_current_portfolio_active_risk(
+        self,
+        *,
+        price_source: str | None = None,
+        benchmark_id: str = active_risk.DEFAULT_BENCHMARK_ID,
+    ) -> PortfolioActiveRiskReport:
+        """Active risk (§15) of the current book against ``benchmark_id``,
+        with the risk version for the book's date, found as
+        ``analyze_current_portfolio_risk`` finds it.
+
+        Raises ``active_risk.UnknownBenchmarkError`` for an unknown benchmark
+        (before any version is built), and otherwise what
+        ``analyze_current_portfolio_risk`` raises.
+        """
+        active_risk.check_benchmark_id(benchmark_id)
+        snapshot_id, book = self._current_book()
+        day = book.as_of or date.today().isoformat()
+        version = self.ensure_risk_model(day, source=price_source)
+        return active_risk.portfolio_active_risk(
+            book,
+            self.load_risk_model(version.id or ""),
+            workspace_id=self._workspace_id,
+            portfolio_id=snapshot_id,
+            benchmark_id=benchmark_id,
             requested_source=prices.resolve_price_source(price_source),
         )
 

@@ -1,8 +1,12 @@
 """A book's factor risk against a stored risk-model version (Batch 2, §14).
 
-``portfolio_factor_risk`` scores each holding against a stored version and
-decomposes the book (``risk_decomposition.decompose_portfolio_risk``). Nothing
-it computes is persisted.
+``model_book`` scores each holding against a stored version: weights,
+exposures and how they were obtained, specific risk, daily returns and
+residuals, the unmodeled and low-confidence holdings, and the disclosures.
+Every portfolio view starts from it, so all agree on which holdings are
+modeled and why. ``portfolio_factor_risk`` decomposes the modeled book
+(``risk_decomposition.decompose_portfolio_risk``); ``active_risk`` decomposes
+it against a benchmark. Nothing computed here is persisted.
 
 Per holding:
 
@@ -67,6 +71,7 @@ from tradingagents.factor_intelligence.fixtures import (
 )
 from tradingagents.factor_intelligence.risk_decomposition import (
     decompose_portfolio_risk,
+    gross_coverage,
     holding_weights,
 )
 from tradingagents.factor_intelligence.risk_model import StoredRiskModel
@@ -165,7 +170,10 @@ class _Holding:
 
 
 @dataclass(frozen=True)
-class _Modeled:
+class ModeledHolding:
+    """A holding the model can use: its exposures, specific risk and how they
+    were obtained."""
+
     symbol: str
     weight: float
     exposures: np.ndarray  # over the covariance's factor codes
@@ -177,6 +185,78 @@ class _Modeled:
     snapshot: SecurityFundamentalSnapshot
     sector_estimated: bool
     exposure_method: str
+
+
+@dataclass(frozen=True)
+class ModeledBook:
+    """A book scored against a stored risk version (``model_book``): which
+    holdings are modeled, with what, and which are not and why.
+
+    Every portfolio view (factor risk, active risk, attribution, stress,
+    drill-down) starts from this, so they all agree on the modeled holdings.
+    Variances are annualized; returns and residuals are daily, on the
+    version's dates.
+    """
+
+    model: StoredRiskModel
+    universe: UniverseExposures
+    as_of: str
+    nav: float
+    cash_weight: float
+    weights: dict[str, float]  # every priced holding: market value / NAV
+    factor_codes: list[str]  # the covariance's
+    covariance: np.ndarray  # annualized, over factor_codes
+    modeled: list[ModeledHolding]  # in symbol order
+    unmodeled: list[UnmodeledHolding]  # in symbol order
+    low_confidence: list[LowConfidenceHolding]
+    disclosures: list[str]
+    # Every priced holding's daily returns on the version's dates (None for a
+    # book with no priced holding), and each modeled holding's residual: its
+    # return minus its exposures times that day's factor returns.
+    returns: pd.DataFrame | None
+    residuals: pd.DataFrame
+
+    @property
+    def symbols(self) -> list[str]:
+        return [m.symbol for m in self.modeled]
+
+    def exposure_frame(self) -> pd.DataFrame:
+        """Modeled holdings x factor codes."""
+        return pd.DataFrame(
+            np.array([m.exposures for m in self.modeled]).reshape(
+                len(self.modeled), len(self.factor_codes)
+            ),
+            index=self.symbols,
+            columns=self.factor_codes,
+        )
+
+    def exposures_by_method(self) -> dict[str, list[str]]:
+        """Exposure method -> the modeled holdings whose exposures it gave."""
+        out: dict[str, list[str]] = {}
+        for m in self.modeled:
+            out.setdefault(m.exposure_method, []).append(m.symbol)
+        return out
+
+    @property
+    def unmodeled_weights(self) -> list[float]:
+        return [u.weight for u in self.unmodeled if u.weight is not None]
+
+    @property
+    def coverage(self) -> float:
+        """Σ|w| of modeled holdings over Σ|w| of holdings with a known weight."""
+        return gross_coverage([m.weight for m in self.modeled], self.unmodeled_weights)
+
+    def decompose(self):
+        """``decompose_portfolio_risk`` of the modeled holdings at their weights."""
+        return decompose_portfolio_risk(
+            [m.weight for m in self.modeled],
+            self.exposure_frame().to_numpy(dtype=float),
+            self.covariance,
+            [m.specific_variance for m in self.modeled],
+            factor_ids=self.factor_codes,
+            security_ids=self.symbols,
+            unmodeled_weights=self.unmodeled_weights,
+        )
 
 
 def _holdings(portfolio: Portfolio) -> list[_Holding]:
@@ -229,6 +309,17 @@ def residuals_against_factor_returns(
     return pd.DataFrame(out, index=returns.index, columns=list(returns.columns))
 
 
+def universe_cap_weights(universe: UniverseExposures) -> np.ndarray:
+    """The universe's market caps as weights summing to 1, in universe order.
+    A name without a usable (finite, positive) market cap gets no weight."""
+    caps = np.asarray(universe.market_caps, dtype=float)
+    usable = np.isfinite(caps) & (caps > 0)
+    if not usable.any():
+        raise ValueError("no universe name has a usable market cap")
+    w = np.where(usable, caps, 0.0)
+    return w / w.sum()
+
+
 def market_portfolio_exposures(universe: UniverseExposures, codes: list[str]) -> np.ndarray:
     """The exposures (over ``codes``) of the universe's cap-weighted portfolio.
 
@@ -237,12 +328,7 @@ def market_portfolio_exposures(universe: UniverseExposures, codes: list[str]) ->
     day, ``F_t @ m``, is the common market move the model explains. A name
     without a usable market cap gets no weight.
     """
-    caps = np.asarray(universe.market_caps, dtype=float)
-    usable = np.isfinite(caps) & (caps > 0)
-    if not usable.any():
-        raise ValueError("no universe name has a usable market cap")
-    w = np.where(usable, caps, 0.0)
-    w = w / w.sum()
+    w = universe_cap_weights(universe)
     frame = universe.frame().reindex(columns=codes).fillna(0.0)
     return w @ frame.to_numpy(dtype=float)
 
@@ -315,17 +401,106 @@ def _version_summary(model: StoredRiskModel) -> RiskModelVersionSummary:
     )
 
 
-def portfolio_factor_risk(
+def universe_holding(
+    model: StoredRiskModel,
+    universe: UniverseExposures,
+    symbol: str,
+    weight: float,
+    snapshot: SecurityFundamentalSnapshot,
+) -> ModeledHolding | int:
+    """A universe name modeled with the version's own exposures and stored
+    specific risk, or, when the version has no estimate for it, its
+    observation count (0 when it has no row)."""
+    row = model.specific_risk.loc[symbol] if symbol in model.specific_risk.index else None
+    obs = int(row["observation_count"]) if row is not None else 0
+    if row is None or row["status"] != "estimated":
+        return obs
+    codes = [str(c) for c in model.covariance.columns]
+    return ModeledHolding(
+        symbol=symbol,
+        weight=weight,
+        exposures=universe.frame().loc[symbol].reindex(codes).fillna(0.0).to_numpy(),
+        specific_variance=float(row["specific_variance"]),
+        specific_volatility=float(row["specific_volatility"]),
+        confidence=float(row["confidence"]),
+        observation_count=obs,
+        in_universe=True,
+        snapshot=snapshot,
+        sector_estimated=True,
+        exposure_method=EXPOSURES_FROM_MODEL,
+    )
+
+
+def unmodeled_holding(
+    model: StoredRiskModel, symbol: str, weight: float | None, observations: int,
+    detail: str | None = None,
+) -> UnmodeledHolding:
+    """A priced holding the model cannot use: no prices, or too short a history."""
+    min_obs = int(model.version.estimation_parameters["specific_min_observations"])
+    if observations <= 0:
+        reason, text = NO_PRICES, detail or f"no {model.price_source} prices in the window"
+    else:
+        reason = short_history_reason(min_obs)
+        text = detail or f"{observations} daily residuals; at least {min_obs} needed"
+    return UnmodeledHolding(symbol=symbol, weight=weight, reason=reason, detail=text)
+
+
+def low_confidence_reasons(m: ModeledHolding) -> list[LowConfidenceHolding]:
+    """Why a modeled holding's numbers deserve less trust, if they do."""
+    out: list[LowConfidenceHolding] = []
+    if m.snapshot.source == "synthetic":
+        out.append(
+            LowConfidenceHolding(
+                symbol=m.symbol,
+                reason=SYNTHETIC_FUNDAMENTALS,
+                detail=(
+                    "no fixture fundamentals; its exposures use placeholder values"
+                    if m.exposure_method == EXPOSURES_FROM_FUNDAMENTALS
+                    else "no fixture fundamentals, so its sector is unknown; its "
+                    "exposures are estimated from its returns instead"
+                ),
+            )
+        )
+    if not m.sector_estimated:
+        if (m.snapshot.asset_type or "").lower() == "etf":
+            what = "an ETF"
+        else:
+            what = f"sector {m.snapshot.sector or 'unknown'} has no estimated factor"
+        out.append(
+            LowConfidenceHolding(
+                symbol=m.symbol,
+                reason=SECTOR_NOT_ESTIMATED,
+                detail=(
+                    f"{what}: no sector factor of its own. Its market beta "
+                    "(carried by the sector factors at the universe's cap "
+                    "weights) and style exposures are estimated from its "
+                    "returns, and the rest of its moves is its specific risk"
+                ),
+            )
+        )
+    if m.confidence < LOW_CONFIDENCE_THRESHOLD:
+        out.append(
+            LowConfidenceHolding(
+                symbol=m.symbol,
+                reason=LOW_SPECIFIC_CONFIDENCE,
+                detail=f"confidence {m.confidence:.2f} from {m.observation_count} observations",
+            )
+        )
+    return out
+
+
+def model_book(
     portfolio: Portfolio,
     model: StoredRiskModel,
     *,
-    workspace_id: str,
-    portfolio_id: str,
     requested_source: str | None = None,
     universe: UniverseExposures | None = None,
     load_returns: Callable[..., prices.HoldingReturns] | None = None,
-) -> PortfolioFactorRiskReport:
-    """Decompose ``portfolio``'s risk with the stored risk version ``model``.
+) -> ModeledBook:
+    """Score ``portfolio``'s holdings against the stored risk version ``model``:
+    weights, exposures (and how they were obtained), specific risk, daily
+    returns and residuals, the unmodeled and low-confidence holdings, and the
+    disclosures every view of the book carries.
 
     Raises ``BookNotWeightableError`` when the book's NAV (priced positions
     plus cash) is not positive, since weights are then undefined.
@@ -340,8 +515,6 @@ def portfolio_factor_risk(
 
     cov_codes = [str(c) for c in model.covariance.columns]
     cov = model.covariance.to_numpy(dtype=float)
-    definitions = {f.code: f for f in version.factor_definitions}
-    universe_frame = universe.frame()
 
     holdings = _holdings(portfolio)
     priced = [h for h in holdings if h.market_value is not None]
@@ -369,17 +542,10 @@ def portfolio_factor_risk(
         for h in holdings
         if h.market_value is None
     ]
-    modeled: list[_Modeled] = []
+    modeled: list[ModeledHolding] = []
 
-    def leave_out(symbol: str, observations: int, detail: str | None = None) -> None:
-        if observations <= 0:
-            reason, text = NO_PRICES, detail or f"no {model.price_source} prices in the window"
-        else:
-            reason = short_history_reason(min_obs)
-            text = detail or f"{observations} daily residuals; at least {min_obs} needed"
-        unmodeled.append(
-            UnmodeledHolding(symbol=symbol, weight=weights[symbol], reason=reason, detail=text)
-        )
+    def leave_out(symbol: str, observations: int) -> None:
+        unmodeled.append(unmodeled_holding(model, symbol, weights[symbol], observations))
 
     snapshots = {
         h.symbol: holding_snapshot(
@@ -394,29 +560,14 @@ def portfolio_factor_risk(
         if h.symbol not in universe.symbols:
             outside.append(h.symbol)
             continue
-        row = model.specific_risk.loc[h.symbol] if h.symbol in model.specific_risk.index else None
-        obs = int(row["observation_count"]) if row is not None else 0
-        if row is None or row["status"] != "estimated":
-            leave_out(h.symbol, obs)
-            continue
-        modeled.append(
-            _Modeled(
-                symbol=h.symbol,
-                weight=weights[h.symbol],
-                exposures=universe_frame.loc[h.symbol].reindex(cov_codes).fillna(0.0).to_numpy(),
-                specific_variance=float(row["specific_variance"]),
-                specific_volatility=float(row["specific_volatility"]),
-                confidence=float(row["confidence"]),
-                observation_count=obs,
-                in_universe=True,
-                snapshot=snapshots[h.symbol],
-                sector_estimated=True,
-                exposure_method=EXPOSURES_FROM_MODEL,
-            )
-        )
+        got = universe_holding(model, universe, h.symbol, weights[h.symbol], snapshots[h.symbol])
+        if isinstance(got, ModeledHolding):
+            modeled.append(got)
+        else:
+            leave_out(h.symbol, got)
 
     # Every priced holding's returns on the version's dates, from its source:
-    # a universe name's only feed realized volatility.
+    # a universe name's only feed realized volatility and its residuals.
     dates = [str(d) for d in model.factor_returns.index]
     returns = (
         load_returns(
@@ -428,6 +579,7 @@ def portfolio_factor_risk(
         if priced
         else None
     )
+    factor_returns = model.factor_returns.reindex(columns=cov_codes)
 
     # Everything else: prices from the version's source, residuals against its
     # factor returns, specific risk with its parameters.
@@ -437,7 +589,6 @@ def portfolio_factor_risk(
         estimated_sector = {s: has_estimated_sector(snapshots[s]) for s in outside}
         frame = returns.returns.reindex(columns=outside)
         frame.index = model.factor_returns.index
-        factor_returns = model.factor_returns.reindex(columns=cov_codes)
         too_short: dict[str, int] = {}
         if not all(estimated_sector.values()):
             market = market_portfolio_exposures(universe, cov_codes)
@@ -481,7 +632,7 @@ def portfolio_factor_risk(
                 leave_out(s, est.observation_count if est else 0)
                 continue
             modeled.append(
-                _Modeled(
+                ModeledHolding(
                     symbol=s,
                     weight=weights[s],
                     exposures=exposures.loc[s].to_numpy(dtype=float),
@@ -502,57 +653,7 @@ def portfolio_factor_risk(
 
     modeled.sort(key=lambda m: m.symbol)
     unmodeled.sort(key=lambda u: u.symbol)
-    k = len(cov_codes)
-    decomposition = decompose_portfolio_risk(
-        [m.weight for m in modeled],
-        np.array([m.exposures for m in modeled]).reshape(len(modeled), k),
-        cov,
-        [m.specific_variance for m in modeled],
-        factor_ids=cov_codes,
-        security_ids=[m.symbol for m in modeled],
-        unmodeled_weights=[u.weight for u in unmodeled if u.weight is not None],
-    )
-
-    low_confidence: list[LowConfidenceHolding] = []
-    for m in modeled:
-        if m.snapshot.source == "synthetic":
-            low_confidence.append(
-                LowConfidenceHolding(
-                    symbol=m.symbol,
-                    reason=SYNTHETIC_FUNDAMENTALS,
-                    detail=(
-                        "no fixture fundamentals; its exposures use placeholder values"
-                        if m.exposure_method == EXPOSURES_FROM_FUNDAMENTALS
-                        else "no fixture fundamentals, so its sector is unknown; its "
-                        "exposures are estimated from its returns instead"
-                    ),
-                )
-            )
-        if not m.sector_estimated:
-            if (m.snapshot.asset_type or "").lower() == "etf":
-                what = "an ETF"
-            else:
-                what = f"sector {m.snapshot.sector or 'unknown'} has no estimated factor"
-            low_confidence.append(
-                LowConfidenceHolding(
-                    symbol=m.symbol,
-                    reason=SECTOR_NOT_ESTIMATED,
-                    detail=(
-                        f"{what}: no sector factor of its own. Its market beta "
-                        "(carried by the sector factors at the universe's cap "
-                        "weights) and style exposures are estimated from its "
-                        "returns, and the rest of its moves is its specific risk"
-                    ),
-                )
-            )
-        if m.confidence < LOW_CONFIDENCE_THRESHOLD:
-            low_confidence.append(
-                LowConfidenceHolding(
-                    symbol=m.symbol,
-                    reason=LOW_SPECIFIC_CONFIDENCE,
-                    detail=f"confidence {m.confidence:.2f} from {m.observation_count} observations",
-                )
-            )
+    low_confidence = [r for m in modeled for r in low_confidence_reasons(m)]
 
     disclosures = list(LIMITATIONS_DISCLOSURES)
     disclosures.append(FIXED_EXPOSURES_DISCLOSURE)
@@ -564,17 +665,78 @@ def portfolio_factor_risk(
         if requested_source == "auto":
             disclosures.append(AUTO_FALLBACK_DISCLOSURE)
 
-    by_symbol = {m.symbol: m for m in modeled}
+    symbols = [m.symbol for m in modeled]
+    if returns is not None and symbols:
+        frame = returns.returns.reindex(columns=symbols)
+        frame.index = model.factor_returns.index
+        held = pd.DataFrame(
+            np.array([m.exposures for m in modeled]), index=symbols, columns=cov_codes
+        )
+        all_residuals = residuals_against_factor_returns(frame, held, factor_returns)
+    else:
+        all_residuals = pd.DataFrame(index=model.factor_returns.index, columns=symbols, dtype=float)
+
+    return ModeledBook(
+        model=model,
+        universe=universe,
+        as_of=as_of,
+        nav=nav,
+        cash_weight=float(portfolio.cash / nav),
+        weights=weights,
+        factor_codes=cov_codes,
+        covariance=cov,
+        modeled=modeled,
+        unmodeled=unmodeled,
+        low_confidence=low_confidence,
+        disclosures=disclosures,
+        returns=returns.returns if returns is not None else None,
+        residuals=all_residuals,
+    )
+
+
+def factor_names(model: StoredRiskModel, code: str) -> tuple[str, str]:
+    """A factor code's (id, name) in the version, falling back to the code."""
+    definition = next((f for f in model.version.factor_definitions if f.code == code), None)
+    if definition is None:
+        return code, code
+    return definition.id or code, definition.name
+
+
+def portfolio_factor_risk(
+    portfolio: Portfolio,
+    model: StoredRiskModel,
+    *,
+    workspace_id: str,
+    portfolio_id: str,
+    requested_source: str | None = None,
+    universe: UniverseExposures | None = None,
+    load_returns: Callable[..., prices.HoldingReturns] | None = None,
+) -> PortfolioFactorRiskReport:
+    """Decompose ``portfolio``'s risk with the stored risk version ``model``.
+
+    Raises ``BookNotWeightableError`` when the book's NAV (priced positions
+    plus cash) is not positive, since weights are then undefined.
+    """
+    book = model_book(
+        portfolio,
+        model,
+        requested_source=requested_source,
+        universe=universe,
+        load_returns=load_returns,
+    )
+    params = model.version.estimation_parameters
+    decomposition = book.decompose()
+    by_symbol = {m.symbol: m for m in book.modeled}
     stored_backtest = (model.validation_report or {}).get("backtest")
     return PortfolioFactorRiskReport(
         portfolio_id=portfolio_id,
         workspace_id=workspace_id,
-        effective_date=as_of,
+        effective_date=book.as_of,
         model_version=_version_summary(model),
         price_source=model.price_source,
         illustrative=model.illustrative,
-        nav=nav,
-        cash_weight=float(portfolio.cash / nav),
+        nav=book.nav,
+        cash_weight=book.cash_weight,
         total_variance=decomposition.total_variance,
         total_volatility=decomposition.total_volatility,
         factor_variance=decomposition.factor_variance,
@@ -587,12 +749,9 @@ def portfolio_factor_risk(
         reconciled=decomposition.reconciled,
         factor_contributions=[
             FactorRiskContributionOut(
-                factor_id=(definitions[c.factor_id].id if c.factor_id in definitions else None)
-                or c.factor_id,
+                factor_id=factor_names(model, c.factor_id)[0],
                 factor_code=c.factor_id,
-                factor_name=(
-                    definitions[c.factor_id].name if c.factor_id in definitions else c.factor_id
-                ),
+                factor_name=factor_names(model, c.factor_id)[1],
                 exposure=c.exposure,
                 marginal_risk=c.marginal_risk,
                 component_risk=c.component_risk,
@@ -621,18 +780,18 @@ def portfolio_factor_risk(
             )
             for c in decomposition.holding_contributions
         ],
-        unmodeled=unmodeled,
-        low_confidence=low_confidence,
-        disclosures=disclosures,
+        unmodeled=book.unmodeled,
+        low_confidence=book.low_confidence,
+        disclosures=book.disclosures,
         realized_volatility=_realized_volatility(
-            modeled,
-            cov,
-            returns.returns if returns is not None else None,
+            book.modeled,
+            book.covariance,
+            book.returns,
             index=model.factor_returns.index,
             modeled_volatility=decomposition.total_volatility,
             half_life=float(params["covariance_half_life_days"]),
-            annualization=annualization,
-            min_observations=min_obs,
+            annualization=int(params["annualization"]),
+            min_observations=int(params["specific_min_observations"]),
         ),
         backtest=(
             RiskModelBacktestOut.model_validate(stored_backtest)
@@ -643,7 +802,7 @@ def portfolio_factor_risk(
 
 
 def _realized_volatility(
-    modeled: list[_Modeled],
+    modeled: list[ModeledHolding],
     cov: np.ndarray,
     returns: pd.DataFrame | None,
     *,
