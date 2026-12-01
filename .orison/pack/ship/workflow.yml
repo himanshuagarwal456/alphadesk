@@ -1,0 +1,53 @@
+# Ship takes an ask whose slices are all done to shipped. It starts on the ask, while it's
+# `building`, once every task it links as `slice` is `done`, `dropped` or `shipped` (a fix Triage
+# linked that was planned as an ask of its own). One agent phase first checks every slice is in:
+# Triage links an ask still building to a fix it shouldn't ship without, Plan's `fit` links a
+# folded fix's ask to it, and Groom adds any link still missing. Then it tries the whole ask against its brief's success
+# and hands the operator the accept only when the result misses it or leaves a gap. Not yet sets
+# the ask back to `approved`, so Plan cuts more slices; drop sets it `dropped`. Then it makes a
+# release, when the project has one, and hands the operator its go every time, and ships it.
+# Where landing already puts the work live, there's no release and no go.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+# A second firing on the same task while a run is live is skipped: the live run has it.
+concurrency:
+  - key: "ship:{task.number}"
+    when-taken: skip
+on:
+  - linked-status: {link: slice, status: done}
+    when:
+      status: [building]
+      linked:
+        slice: [done, dropped, shipped]
+  - linked-status: {link: slice, status: dropped}
+    when:
+      status: [building]
+      linked:
+        slice: [done, dropped, shipped]
+  - linked-status: {link: slice, status: shipped}
+    when:
+      status: [building]
+      linked:
+        slice: [done, dropped, shipped]
+run:
+  goal: |
+    Ship ask {task.number}, "{task.title}": every slice of it is done or dropped.
+
+    {task.notes}
+
+    Its links: {task.links}
+phases:
+  - id: ship
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [shipped, approved, dropped]
+    sets-on: own
+    waits-on: [ask, accept, go]
+  - id: ask
+    kind: operator
+  - id: accept
+    kind: operator
+  - id: go
+    kind: operator

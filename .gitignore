@@ -221,3 +221,7 @@ __marimo__/
 # Enterprise env file (secrets) and generated run reports
 .env.enterprise
 reports/
+
+# Orison: keep the project's pack in git even though build/ is ignored
+!/.orison/
+!/.orison/**

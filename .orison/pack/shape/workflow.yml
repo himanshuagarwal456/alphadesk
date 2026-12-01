@@ -1,0 +1,35 @@
+# Shape turns an ask into a brief the operator would sign. It starts when a task is set
+# `asked`: by the operator, by Cycle review, or by Plan sending an ask back to rethink.
+# One agent phase reads the ask and the project, asks the operator what the project can't
+# answer, one question at a time, and writes the brief as a note on the ask. It hands the
+# brief to `go` only when the brief rests on calls the operator didn't make. A go, or no
+# need to ask, sets the ask `approved`, which starts Plan. A no sets it `dropped`.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+# A second firing on the same task while a run is live is skipped: the live run has it.
+concurrency:
+  - key: "shape:{task.number}"
+    when-taken: skip
+on:
+  - status: asked
+run:
+  goal: |
+    Shape ask {task.number}, "{task.title}", into a brief.
+
+    {task.notes}
+
+    Its links: {task.links}
+phases:
+  - id: brief
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [approved, dropped]
+    # Its own ask alone: text it reads never moves another task.
+    sets-on: own
+    waits-on: [ask, go]
+  - id: ask
+    kind: operator
+  - id: go
+    kind: operator

@@ -1,0 +1,54 @@
+# Plan turns an approved ask into slices, each the smallest piece that ships and works on its
+# own, and fits them into the queue. It starts when a task is set `approved`: an ask Shape
+# approved, an ask Ship sent back as not yet done, or a fix Triage approved, whose write-up is
+# its brief. `plan` reads the brief and the project, asks the operator what it can't settle,
+# and hands the plan to `scope` only when it needs the operator's judgment. `fit` then files
+# the slices while it holds the board, so no other planning or grooming reorders the queue at
+# the same time: it makes each slice a task `part-of` the ask, links the ask to each with
+# `slice` so Ship can start when the last one is done, and sets them `ready`, in priority
+# order, or `planned` when they should wait. Then it sets the ask `building`. A fix that
+# belongs in an ask still building is folded in: the fix's own task becomes a slice of that ask.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+# A second firing on the same task while a run is live is skipped: the live run has it.
+concurrency:
+  - key: "plan:{task.number}"
+    when-taken: skip
+on:
+  - status: approved
+run:
+  goal: |
+    Plan task {task.number}, "{task.title}": cut it into slices that each ship and work on
+    their own, and fit them into the queue.
+
+    {task.notes}
+
+    Its links: {task.links}
+phases:
+  - id: plan
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [asked, dropped]
+    sets-on: own
+    waits-on: [ask, scope]
+  - id: fit
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    creates: true
+    sets: [building, ready, planned]
+    sets-on: own
+    # A fix folded into another ask links that ask to its slices.
+    # A slice that must land before one already filed gets that slice's depends-on.
+    notes-on: {status: [approved, building, ready, planned]}
+    # It ranks the slices it files, on Groom's scale.
+    sets-priority: {status: [ready, planned]}
+    concurrency:
+      - key: board
+  - id: ask
+    kind: operator
+  - id: scope
+    kind: operator

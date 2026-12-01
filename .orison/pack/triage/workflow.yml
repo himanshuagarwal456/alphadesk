@@ -1,0 +1,35 @@
+# Triage looks into one report and sends it where it goes. A report is a task set `reported`:
+# a bug, feedback or an incident, filed by the operator, by Health sweep, by Unblock, or by any
+# phase that finds a problem outside its own work. One agent phase reproduces it, checks it
+# against open work for a duplicate, judges how bad it is and which ask it touches, and routes
+# it: `dropped` for a duplicate or not a bug, `backlog` for a feature or anything not urgent,
+# or `approved` for a fix, its write-up as the brief, so Plan cuts it. Every fix goes through
+# Plan, which puts an urgent one first and folds one into an ask still building.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+# A second firing on the same task while a run is live is skipped: the live run has it.
+concurrency:
+  - key: "triage:{task.number}"
+    when-taken: skip
+on:
+  - status: reported
+run:
+  goal: |
+    Triage report {task.number}, "{task.title}".
+
+    {task.notes}
+
+    Its links: {task.links}
+phases:
+  - id: triage
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [approved, backlog, dropped]
+    sets-on: own
+    # A fix for an ask still building links that ask to it, so its Ship waits for the fix.
+    notes-on: {status: [building]}
+    waits-on: [ask]
+  - id: ask
+    kind: operator

@@ -1,0 +1,105 @@
+# Build takes one slice from `ready` to landed in the project. It starts when a slice is set
+# `ready` once every slice it `depends-on` is `done`, or when the last of those goes `done`.
+# A run's working copy is a clone of the project of its own that reads the project's objects, cut
+# from the project's branch as the engine session recorded it. `catch-up` first brings upstream's
+# branch, the person's own latest commits included, into the project as
+# `refs/orison/upstream/<branch>` and starts the slice from it. The branch comes from the
+# instruction file, so no `base-branch` here can name that ref.
+# `build` makes the change. Three fresh agents judge it, none of which wrote it: `check` runs
+# the project's own checks, `try-it` uses it as a person would, `review` holds it to its "done
+# when". Each writes its findings in the run's work folder, and on a fail picks `build`, which
+# sends the run back there, at most twice for each judge, and then to `held`. `land` asks the operator first when the slice is risky,
+# then puts the slice onto upstream, the project's branch the instruction file names, the way
+# the project lands work. `sync` brings upstream's branch into the project again and passes only
+# once it holds the landed commit, and `mark-done` sets the slice `done`, which starts
+# the slices waiting on it, and Ship once the ask's last slice is done.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+# A second firing on the same task while a run is live is skipped: the live run has it.
+concurrency:
+  - key: "build:{task.number}"
+    when-taken: skip
+on:
+  - status: ready
+    when:
+      linked:
+        depends-on: [done]
+  - linked-status: {link: depends-on, status: done}
+    when:
+      status: [ready]
+      linked:
+        depends-on: [done]
+run:
+  goal: |
+    Build slice {task.number}, "{task.title}", and land it.
+
+    {task.notes}
+
+    Its links: {task.links}
+phases:
+  # `catch-up` first moves this slice's working copy to upstream's branch as it stands, so the
+  # slice starts from everything the person has committed. It never stops the slice: when it
+  # can't, the working copy stays where the run was cut.
+  - id: catch-up
+    kind: command
+    sandbox: none
+    program: catch-up.sh
+    after: [build]
+  - id: build
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    waits-on: [ask]
+    alongside: [ask]
+  - id: check
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    after: {pass: [try-it, {to: build, cap: 2}], cap-spent: held}
+  - id: try-it
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    after: {pass: [review, {to: build, cap: 2}], cap-spent: held}
+  - id: review
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    after: {pass: [land, {to: build, cap: 2}], cap-spent: held}
+  - id: land
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    waits-on: [approve, ask]
+    after: [sync, held]
+    concurrency:
+      - key: upstream
+  # `held` stands before `sync` so its card offers a way back to every phase up to `land`:
+  # a card holds at most nine choices. `land` goes on past it to `sync`, or to it.
+  - id: held
+    kind: operator
+    after: []
+  - id: sync
+    kind: command
+    sandbox: none
+    program: sync.sh
+    concurrency:
+      - key: upstream
+  - id: mark-done
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [done]
+    sets-on: own
+    # It carries a review's note for a later slice to that slice.
+    notes-on: {status: [ready, planned]}
+  - id: ask
+    kind: operator
+  - id: approve
+    kind: operator

@@ -1,0 +1,11 @@
+orison-pack: 1
+# product-engineering: six workflows that play a minimal product engineering org, from an ask
+# to a release. Shape, Plan, Build and Ship start on a task's status, Triage on a report, and
+# Tend on the clock, running Unblock, Groom, Health sweep and Cycle review when each is due. An ask, a slice, a report and a
+# group are all tasks: which one a task is follows from its status and links.
+statuses: [backlog, asked, approved, building, shipped, dropped, planned, ready, done, reported, open, closed]
+links: [part-of, slice, depends-on, in]
+# Build's `land` puts each slice onto upstream itself, and `catch-up` and `sync` bring upstream's
+# branch into the project as `refs/orison/upstream/<branch>`: no branch of the person's moves but
+# by `land`. The key has no effect.
+landed-work: stays-in-copy

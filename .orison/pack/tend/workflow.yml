@@ -1,0 +1,94 @@
+# Every three hours Tend looks at the board and runs what's due of the pack's four timed jobs:
+# Unblock gets stuck work moving, Groom keeps the board true and the queue in order, Health sweep
+# checks the whole project, and Cycle review looks back and sets up the next milestone. Its first
+# step, `look`, runs on Sonnet at low effort and only reads the board and the runs, so a project
+# with nothing going on pays for one short turn, not a full session per job. `look` writes the
+# jobs due, in order, to `due` in the run's work folder; each job runs in turn and hands on to the
+# one listed after it, and `rest` ends a run with nothing due. Each job's phases, prompts and keys
+# are as they were in its own workflow. No `when-taken: skip`: a review waiting on the person must
+# not stop the next Unblock, so `look` never names a job that's live in another Tend run.
+orison-workflow: 2
+work-folder: .orison-work/{run}
+on:
+  - schedule: "13 */3 * * *"
+run:
+  goal: |
+    Tend the project as of {fired-at}. The last Tend run was due at {last-run-at}; a job finds
+    when it last ran itself with `read runs`. `look` lists the jobs due, one per line, in `due`
+    in the run's work folder. When your job is done, hand off to the job listed after yours
+    there, or to `rest` when yours is the last: `"$ORISON_PHASE_TOOL" handoff --next <it>`.
+    `review` goes on to `land`, which ends the run.
+phases:
+  - id: look
+    model: sonnet
+    effort: low
+    sandbox: none
+    after: [unblock, groom, sweep, review, rest]
+  # Unblock.
+  - id: unblock
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    creates: true
+    sets: [reported]
+    sets-on: own
+    alongside: [unblock-ask]
+    after: [groom, sweep, review, rest]
+  # Groom.
+  - id: groom
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    sets: [ready, planned, dropped]
+    sets-on: any
+    sets-priority: {status: [ready, planned]}
+    alongside: [call]
+    concurrency:
+      - key: board
+    after: [sweep, review, rest]
+  # Health sweep.
+  - id: sweep
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    creates: true
+    sets: [reported]
+    sets-on: own
+    after: [review, rest]
+  # Cycle review: `review` proposes the next milestone, and `land` carries out what the operator
+  # approves and ends the run.
+  - id: review
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    waits-on: [review-ask, review-next]
+    after: [land]
+  - id: land
+    model: claude-opus-5-5
+    effort: high
+    advisor: claude-fable-5-2
+    sandbox: none
+    creates: true
+    sets: [open, closed, asked]
+    sets-on: any
+    concurrency:
+      - key: board
+    after: []
+  # Nothing is due: the run ends here, with no seat for a job.
+  - id: rest
+    kind: command
+    sandbox: none
+    program: rest.sh
+    after: {pass: []}
+  - id: unblock-ask
+    kind: operator
+  - id: call
+    kind: operator
+  - id: review-ask
+    kind: operator
+  - id: review-next
+    kind: operator
