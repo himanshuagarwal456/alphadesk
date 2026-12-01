@@ -537,6 +537,71 @@ def load_price_history(
     )
 
 
+@dataclass(frozen=True)
+class HoldingReturns:
+    """Holdings' daily returns on a stored model's dates, from its price source."""
+
+    returns: pd.DataFrame  # model dates x symbols; NaN where a symbol has no return
+    symbol_source: dict[str, str]  # symbol -> "live" | "fixture" | "none"
+    observations: dict[str, int]  # symbol -> non-missing returns on the model's dates
+    price_source: str  # "live" | "fixture"
+
+
+def load_holding_returns(
+    symbols: Iterable[str],
+    *,
+    dates: Sequence[str],
+    price_source: str,
+    as_of: str,
+    seed: int = DEFAULT_SEED,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+) -> HoldingReturns:
+    """Returns of ``symbols`` on ``dates`` (a stored risk model's return dates,
+    oldest first), from that model's ``price_source``.
+
+    Only the holdings are fetched, never the universe: the model already holds
+    what it needs of the universe. ``live`` uses the cached downloader; a
+    symbol whose fetch fails has no prices (source ``"none"``) and never gets
+    synthetic ones. A live return lands on the next model date on or after it,
+    compounded when several do, as in ``load_price_history``. ``fixture`` gives
+    the same seeded synthetic returns ``load_price_history`` would.
+    """
+    if price_source not in ("live", "fixture"):
+        raise ValueError(f"price_source must be live or fixture, got {price_source!r}")
+    syms = _normalize_symbols(symbols)
+    index = pd.DatetimeIndex(pd.to_datetime(list(dates))).normalize()
+    if syms and len(index):
+        if price_source == "fixture":
+            frame = synthetic_returns(
+                syms, as_of=as_of, window=len(index), seed=seed
+            ).returns.reindex(index)
+        else:
+            workers = max(1, min(max_workers, len(syms)))
+            with ThreadPoolExecutor(workers, thread_name_prefix="factor-prices") as pool:
+                fetched = list(pool.map(lambda s: _fetch_live_closes(s, as_of), syms))
+            columns = {}
+            for symbol, closes in zip(syms, fetched, strict=True):
+                if closes is None:
+                    columns[symbol] = pd.Series(np.nan, index=index)
+                    continue
+                before = closes.index[closes.index < index[0]]
+                base = before.max() if len(before) else index[0] - pd.Timedelta(days=1)
+                calendar = pd.DatetimeIndex([base]).append(index)
+                columns[symbol] = _returns_on_calendar(closes, calendar).iloc[1:]
+            frame = pd.DataFrame(columns, index=index)
+        frame = frame.reindex(columns=syms).astype(float)
+    else:
+        frame = pd.DataFrame(index=index, columns=syms, dtype=float)
+    counts = frame.notna().sum()
+    observations = {s: int(counts.get(s, 0)) for s in syms}
+    return HoldingReturns(
+        returns=frame,
+        symbol_source={s: (price_source if observations[s] else "none") for s in syms},
+        observations=observations,
+        price_source=price_source,
+    )
+
+
 def returns_digest(frame: pd.DataFrame) -> str:
     """sha256 of the returns frame, for comparing runs."""
     payload = frame.to_csv(float_format="%.12g", date_format="%Y-%m-%d")

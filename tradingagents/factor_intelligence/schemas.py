@@ -182,3 +182,100 @@ class PortfolioFactorExposureReport(BaseModel):
         "AlphaDesk open multi-factor model (Batch 1 exposures). "
         "Not equivalent to proprietary Barra/Axioma systems."
     )
+
+
+# --------------------------------------------------------------------------
+# Batch 2: portfolio factor risk (§14), served by
+# GET /v1/portfolios/current/factor-risk. Variances, volatilities and
+# contributions are annualized.
+
+
+class RiskModelVersionSummary(BaseModel):
+    """The risk-model version a factor-risk report was computed with."""
+
+    id: str
+    name: str
+    version: str
+    methodology_version: str
+    effective_date: str
+    data_cutoff: str
+    status: ModelStatus
+    parameters: dict = Field(default_factory=dict)
+
+
+class FactorRiskContributionOut(BaseModel):
+    factor_id: str
+    factor_code: str
+    factor_name: str
+    exposure: float
+    marginal_risk: float
+    component_risk: float
+    percentage_of_total_risk: float
+
+
+class SpecificRiskContributionOut(BaseModel):
+    variance: float
+    component_risk: float
+    percentage_of_total_risk: float
+
+
+class HoldingRiskContribution(BaseModel):
+    symbol: str
+    portfolio_weight: float
+    marginal_risk: float
+    component_risk: float
+    percentage_of_total_risk: float
+    specific_volatility: float
+    specific_risk_confidence: float
+    observation_count: int
+    in_estimation_universe: bool
+    fundamentals_source: str
+    # "model" (a universe name), "fundamentals" (standardized with the
+    # universe's statistics) or "returns" (ETFs and holdings with no estimated
+    # sector: market beta and style exposures from their own returns)
+    exposure_method: str
+
+
+class UnmodeledHolding(BaseModel):
+    symbol: str
+    weight: float | None
+    reason: str  # "no prices" | "fewer than 60 observations" | "no market value"
+    detail: str | None = None
+
+
+class LowConfidenceHolding(BaseModel):
+    symbol: str
+    # "synthetic fundamentals" | "sector factor not estimated"
+    # | "specific-risk confidence below 0.5"
+    reason: str
+    detail: str | None = None
+
+
+class PortfolioFactorRiskReport(BaseModel):
+    """API response for a portfolio's factor risk decomposition (§14)."""
+
+    portfolio_id: str
+    workspace_id: str
+    effective_date: str
+    model_version: RiskModelVersionSummary
+    price_source: str
+    illustrative: bool
+    units: str = "annualized"
+    nav: float
+    cash_weight: float
+    total_variance: float
+    total_volatility: float
+    factor_variance: float
+    specific_variance: float
+    factor_variance_share: float
+    specific_variance_share: float
+    coverage: float
+    reconciliation_residual: float
+    reconciliation_tolerance: float
+    reconciled: bool
+    factor_contributions: list[FactorRiskContributionOut] = Field(default_factory=list)
+    specific_contribution: SpecificRiskContributionOut
+    holding_contributions: list[HoldingRiskContribution] = Field(default_factory=list)
+    unmodeled: list[UnmodeledHolding] = Field(default_factory=list)
+    low_confidence: list[LowConfidenceHolding] = Field(default_factory=list)
+    disclosures: list[str] = Field(default_factory=list)

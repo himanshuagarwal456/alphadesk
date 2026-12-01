@@ -7,9 +7,10 @@ import logging
 from datetime import date
 from typing import Any
 
+import pandas as pd
 from sqlalchemy.orm import Session
 
-from tradingagents.factor_intelligence import prices, risk_model as risk_models
+from tradingagents.factor_intelligence import portfolio_risk, prices, risk_model as risk_models
 from tradingagents.factor_intelligence.catalog import (
     MODEL_NAME,
     active_model_version,
@@ -29,6 +30,7 @@ from tradingagents.factor_intelligence.schemas import (
     FactorModelVersion,
     ModelStatus,
     PortfolioFactorExposureReport,
+    PortfolioFactorRiskReport,
     SecurityFactorExposure,
     SecurityFundamentalSnapshot,
 )
@@ -131,9 +133,10 @@ class FactorIntelligenceService:
         persist: bool = True,
     ) -> PortfolioFactorExposureReport:
         day = as_of or portfolio.as_of or date.today().isoformat()
-        if model_version_id:
-            model = self.get_model(model_version_id) or self.ensure_catalog(as_of=day)
-        else:
+        model = self.get_model(model_version_id) if model_version_id else None
+        if model is None or model.name != MODEL_NAME:
+            # Only a Batch 1 exposure model labels exposures; a risk version
+            # id (or an unknown one) falls back to the active Batch 1 model.
             model = self.ensure_catalog(as_of=day)
 
         symbols = [p.symbol for p in portfolio.open_positions]
@@ -181,12 +184,8 @@ class FactorIntelligenceService:
             security_exposures=portfolio_secs,
         )
 
-    def analyze_current_portfolio(
-        self,
-        *,
-        as_of: str | None = None,
-        model_version_id: str | None = None,
-    ) -> PortfolioFactorExposureReport:
+    def _current_book(self) -> tuple[str, Portfolio]:
+        """The workspace's current book and its snapshot id (KeyError if none)."""
         controls = PortfolioStateRepository(self._session).get_controls(self._workspace_id)
         snapshot_id = controls.current_snapshot_id or CURRENT_SNAPSHOT_ID
         book = PortfolioRepository(self._session).get(self._workspace_id, snapshot_id)
@@ -197,6 +196,15 @@ class FactorIntelligenceService:
             snapshot_id = CURRENT_SNAPSHOT_ID
         if book is None:
             raise KeyError("no current portfolio")
+        return snapshot_id, book
+
+    def analyze_current_portfolio(
+        self,
+        *,
+        as_of: str | None = None,
+        model_version_id: str | None = None,
+    ) -> PortfolioFactorExposureReport:
+        snapshot_id, book = self._current_book()
         return self.analyze_portfolio(
             book,
             as_of=as_of or book.as_of,
@@ -237,7 +245,12 @@ class FactorIntelligenceService:
                 return self._settled(found)
 
         history = prices.load_price_history(as_of=day, source=requested)
-        version = risk_models.new_risk_model_version(day, history.price_source)
+        last = history.returns.index[-1] if len(history.returns.index) else None
+        version = risk_models.new_risk_model_version(
+            day,
+            history.price_source,
+            data_cutoff=pd.Timestamp(last).strftime("%Y-%m-%d") if last is not None else None,
+        )
         stored, inserted = self._repo.insert_model(version)
         if not inserted:
             return self._settled(stored)
@@ -309,6 +322,30 @@ class FactorIntelligenceService:
             covariance=self._repo.get_factor_covariance(version_id),
             specific_risk=self._repo.get_specific_risk(version_id),
             validation_report=self._repo.get_validation_report(version_id),
+        )
+
+    def analyze_current_portfolio_risk(
+        self, *, price_source: str | None = None
+    ) -> PortfolioFactorRiskReport:
+        """Factor risk (§14) of the current book with the risk version for the
+        book's date, built on demand (``ensure_risk_model``) or reused.
+
+        The version is looked up by the book's date, never as "whichever risk
+        version is active", so building another date's version does not change
+        this book's numbers. Nothing per portfolio is persisted. Raises
+        ``KeyError`` with no current book,
+        ``portfolio_risk.BookNotWeightableError`` when the book's NAV is not
+        positive, and the ``ensure_risk_model`` errors.
+        """
+        snapshot_id, book = self._current_book()
+        day = book.as_of or date.today().isoformat()
+        version = self.ensure_risk_model(day, source=price_source)
+        return portfolio_risk.portfolio_factor_risk(
+            book,
+            self.load_risk_model(version.id or ""),
+            workspace_id=self._workspace_id,
+            portfolio_id=snapshot_id,
+            requested_source=prices.resolve_price_source(price_source),
         )
 
     def risk_model_residuals(self, version_id: str):

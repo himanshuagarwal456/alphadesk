@@ -161,6 +161,12 @@ def decompose_portfolio_risk(
                       ("specific_variances", d)):
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"{name} must be finite")
+    if isinstance(unmodeled_weights, Mapping):
+        unmodeled = list(unmodeled_weights.values())
+    else:
+        unmodeled = list(unmodeled_weights)
+    if not np.all(np.isfinite(np.asarray(unmodeled, dtype=float))):
+        raise ValueError("unmodeled_weights must be finite")
     if np.any(d < 0):
         raise ValueError("specific_variances must be non-negative")
     if not np.allclose(F, F.T, rtol=0.0, atol=1e-12):
@@ -208,11 +214,6 @@ def decompose_portfolio_risk(
         h_marginal = h_component = h_pct = np.zeros(n)
         spec_component = spec_pct = 0.0
         residual = 0.0
-
-    if isinstance(unmodeled_weights, Mapping):
-        unmodeled = list(unmodeled_weights.values())
-    else:
-        unmodeled = list(unmodeled_weights)
 
     return RiskDecomposition(
         total_variance=float(total_var),
