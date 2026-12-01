@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from tradingagents.factor_intelligence.catalog import active_model_version
+from tradingagents.factor_intelligence.catalog import (
+    MODEL_VERSION,
+    NEUTRALIZE,
+    active_model_version,
+)
 from tradingagents.factor_intelligence.characteristics import (
     compute_characteristics,
     standardize,
@@ -15,6 +20,8 @@ from tradingagents.factor_intelligence.characteristics import (
 from tradingagents.factor_intelligence.exposures import (
     aggregate_portfolio_exposures,
     build_security_exposures,
+    fit_exposure_standardization,
+    fit_neutralization,
 )
 from tradingagents.factor_intelligence.fixtures import fixture_universe
 from tradingagents.portfolio.schemas import Portfolio, Position
@@ -75,6 +82,79 @@ def test_security_and_portfolio_exposures_reconcile() -> None:
     assert "SIZE" in by_code
     # Tech overweight expected from AAPL+AMD
     assert by_code.get("SECTOR_TECHNOLOGY", 0) > by_code.get("SECTOR_FINANCIALS", 0)
+
+
+def _unneutralized(model):
+    params = {**model.estimation_parameters, "neutralize": {}}
+    return model.model_copy(update={"estimation_parameters": params})
+
+
+def _by_symbol(exposures, code: str) -> dict[str, float]:
+    return {e.symbol: e.normalized_exposure for e in exposures if e.factor_code == code}
+
+
+def test_batch1_model_1_1_0_records_the_liquidity_neutralization() -> None:
+    model = active_model_version(as_of="2026-07-21")
+    assert model.version == MODEL_VERSION == "1.1.0"
+    assert NEUTRALIZE == {"LIQUIDITY": "SIZE"}
+    assert model.estimation_parameters["neutralize"] == {"LIQUIDITY": "SIZE"}
+    liquidity = next(f for f in model.factor_definitions if f.code == "LIQUIDITY")
+    assert "neutralized against Size" in liquidity.description
+
+
+def test_fit_neutralization_is_an_equal_weighted_ols_with_intercept() -> None:
+    against = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+    noise = [0.1, -0.2, 0.0, 0.3, -0.1, -0.1]
+    scores = [1.0 + 0.5 * a + e for a, e in zip(against, noise, strict=True)]
+    fit = fit_neutralization("LIQUIDITY", "SIZE", scores, against)
+    slope, intercept = np.polyfit(against, scores, 1)
+    assert fit.applied and fit.names == 6
+    assert fit.slope == pytest.approx(slope)
+    assert fit.intercept == pytest.approx(intercept)
+    resid = np.array(scores) - intercept - slope * np.array(against)
+    assert fit.residual_moments == pytest.approx((0.0, resid.std(ddof=0)), abs=1e-12)
+    out = [fit.neutralize(s, a) for s, a in zip(scores, against, strict=True)]
+    assert np.allclose(out, resid / resid.std(ddof=0))
+    assert abs(np.corrcoef(out, against)[0, 1]) < 1e-12
+
+    # A constant ``against`` explains nothing: the score is only re-z-scored.
+    flat = fit_neutralization("LIQUIDITY", "SIZE", scores, [1.0] * 6)
+    assert flat.slope == 0.0 and flat.intercept == pytest.approx(np.mean(scores))
+
+    # Below five names nothing is fitted, the reason is recorded, and scores
+    # pass through unchanged.
+    few = fit_neutralization("LIQUIDITY", "SIZE", scores[:4], against[:4])
+    assert not few.applied and few.names == 4
+    assert few.slope is None and few.intercept is None and few.residual_moments is None
+    assert "4 names" in few.skipped_reason and "fewer than 5" in few.skipped_reason
+    assert few.neutralize(0.7, 3.0) == 0.7
+    with pytest.raises(ValueError):
+        fit_neutralization("LIQUIDITY", "SIZE", scores, against[:5])
+
+
+def test_below_five_names_liquidity_is_not_neutralized_and_that_is_recorded() -> None:
+    as_of = "2026-07-21"
+    model = active_model_version(as_of=as_of)
+    four = fixture_universe(["AAPL", "AMD", "JPM", "XOM"], as_of=as_of)
+    (fit,) = fit_exposure_standardization(four, model=model).neutralizations
+    assert (fit.factor, fit.against, fit.names, fit.applied) == ("LIQUIDITY", "SIZE", 4, False)
+    assert "fewer than 5" in fit.skipped_reason
+    assert _by_symbol(build_security_exposures(four, model=model), "LIQUIDITY") == _by_symbol(
+        build_security_exposures(four, model=_unneutralized(model)), "LIQUIDITY"
+    )
+
+    # Five names (the winsorizing minimum too): neutralized over them.
+    five = fixture_universe(["AAPL", "AMD", "JPM", "XOM", "NEE"], as_of=as_of)
+    (fit,) = fit_exposure_standardization(five, model=model).neutralizations
+    assert fit.applied and fit.names == 5
+    exposures = build_security_exposures(five, model=model)
+    liquidity = _by_symbol(exposures, "LIQUIDITY")
+    size = _by_symbol(exposures, "SIZE")
+    symbols = [s.symbol for s in five]
+    assert abs(np.corrcoef([liquidity[s] for s in symbols], [size[s] for s in symbols])[0, 1]) < 1e-9
+    assert liquidity != _by_symbol(
+        build_security_exposures(five, model=_unneutralized(model)), "LIQUIDITY"
+    )
 
 
 @pytest.fixture()

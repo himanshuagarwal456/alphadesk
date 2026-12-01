@@ -14,7 +14,12 @@ from tradingagents.factor_intelligence.schemas import (
 
 METHODOLOGY_VERSION = "factor-intelligence-batch1"
 MODEL_NAME = "alphadesk-us-equity-v1"
-MODEL_VERSION = "1.0.0"
+# 1.1.0: LIQUIDITY is neutralized against SIZE (``NEUTRALIZE``).
+MODEL_VERSION = "1.1.0"
+# Factor -> the factor it is neutralized against when exposures are
+# standardized (exposures.py): its score is replaced by the re-z-scored
+# residual of an equal-weighted cross-sectional OLS on the other's score.
+NEUTRALIZE: dict[str, str] = {"LIQUIDITY": "SIZE"}
 
 
 def default_factor_definitions() -> list[FactorDefinition]:
@@ -67,7 +72,10 @@ def default_factor_definitions() -> list[FactorDefinition]:
             code="LIQUIDITY",
             name="Liquidity",
             category=FactorCategory.STYLE,
-            description="Average dollar volume liquidity score.",
+            description=(
+                "Average dollar volume liquidity score, neutralized against Size: "
+                "liquidity beyond what market cap explains."
+            ),
         ),
         FactorDefinition(
             code="DIVIDEND_YIELD",
@@ -117,6 +125,7 @@ def active_model_version(*, as_of: str | None = None) -> FactorModelVersion:
             "winsorize_pct": 0.025,
             "standardize": "cross_section_zscore",
             "missing_data": "industry_median_then_universe_median",
+            "neutralize": dict(NEUTRALIZE),
             "batch": 1,
         },
         status=ModelStatus.ACTIVE,

@@ -113,14 +113,37 @@ _STYLE_DAILY_VOL: dict[str, float] = {
 # Annual specific vol = this share of the fixture's trailing vol, clipped.
 # Median total vol is ~26% a year. At this noise the daily WLS regression on
 # the 50 names (factor_returns.py) recovers the sectors and MOMENTUM/GROWTH
-# well (daily correlation ~0.85-0.95) but not the collinear pairs
-# SIZE/LIQUIDITY and MARKET/LOW_VOLATILITY (~0.3-0.7): their exposures
-# correlate at about -0.94. ``synthetic_returns(specific_scale=0.1)`` gives
-# every planted factor above 0.95, which is what recovery tests use.
+# well (daily correlation ~0.85-0.95), SIZE and LIQUIDITY less well (~0.7-0.85;
+# LIQUIDITY is neutralized against SIZE, exposures.py) and the collinear pair
+# MARKET/LOW_VOLATILITY worst (~0.5-0.75): their exposures correlate at about
+# -0.93. ``synthetic_returns(specific_scale=0.1)`` gives every planted factor
+# above 0.95, which is what recovery tests use.
 _SPECIFIC_VOL_SHARE = 0.4
 _SPECIFIC_VOL_BOUNDS = (0.08, 0.30)
 # Exposure values do not depend on the date; one fixed label keeps them cacheable.
 _EXPOSURE_AS_OF = "2000-01-03"
+
+
+@dataclass(frozen=True)
+class CorrelatedSizeLiquidity:
+    """Planted SIZE and LIQUIDITY daily returns correlated ``correlation``, at
+    annual vols ``size_vol`` and ``liquidity_vol``, in place of the default
+    independent ones (``planted_factor_returns(size_liquidity=...)``).
+
+    The defaults are live-sized: on live prices the two estimated factor
+    returns ran about 21% and 24% a year, correlated about 0.9.
+    """
+
+    correlation: float = 0.9
+    size_vol: float = 0.21
+    liquidity_vol: float = 0.24
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.correlation) and -1.0 <= self.correlation <= 1.0):
+            raise ValueError(f"correlation must be in [-1, 1], got {self.correlation!r}")
+        for vol in (self.size_vol, self.liquidity_vol):
+            if not (math.isfinite(vol) and vol >= 0):
+                raise ValueError(f"vols must be >= 0, got {vol!r}")
 
 
 @dataclass(frozen=True)
@@ -155,6 +178,7 @@ class SyntheticReturns:
 
     ``returns = exposures @ factor_returns + specific_returns``, where a
     SECTOR_OTHER name loads on the equal-weight mean of the sector returns.
+    ``exposures`` are the ones the returns were planted on.
     """
 
     returns: pd.DataFrame  # dates x symbols
@@ -220,14 +244,35 @@ def _business_dates(as_of: str, window: int) -> pd.DatetimeIndex:
     return pd.bdate_range(end=pd.Timestamp(as_of).normalize(), periods=window)
 
 
-def planted_factor_returns(dates: pd.DatetimeIndex, *, seed: int = DEFAULT_SEED) -> pd.DataFrame:
-    """Daily factor returns the synthetic prices are generated from."""
+def planted_factor_returns(
+    dates: pd.DatetimeIndex,
+    *,
+    seed: int = DEFAULT_SEED,
+    size_liquidity: CorrelatedSizeLiquidity | None = None,
+) -> pd.DataFrame:
+    """Daily factor returns the synthetic prices are generated from.
+
+    With ``size_liquidity``, SIZE and LIQUIDITY are rebuilt from the same
+    standard normal draws (SIZE's draw, then LIQUIDITY = ρ·SIZE's draw +
+    sqrt(1-ρ²)·LIQUIDITY's draw) at the pair's vols; every other factor is
+    exactly the default one.
+    """
     rng = np.random.default_rng(seed)
     n = len(dates)
     common = rng.normal(_COMMON_DAILY_MEAN, _COMMON_DAILY_VOL, n)
     sectors = common[:, None] + rng.normal(0.0, _SECTOR_DAILY_VOL, (n, len(ESTIMATED_SECTOR_CODES)))
     style_vols = np.array([_STYLE_DAILY_VOL[c] for c in STYLE_FACTOR_CODES])
-    styles = rng.standard_normal((n, len(STYLE_FACTOR_CODES))) * style_vols
+    draws = rng.standard_normal((n, len(STYLE_FACTOR_CODES)))
+    styles = draws * style_vols
+    if size_liquidity is not None:
+        i_size = STYLE_FACTOR_CODES.index("SIZE")
+        i_liq = STYLE_FACTOR_CODES.index("LIQUIDITY")
+        rho = float(size_liquidity.correlation)
+        root = math.sqrt(TRADING_DAYS_PER_YEAR)
+        styles[:, i_size] = draws[:, i_size] * size_liquidity.size_vol / root
+        styles[:, i_liq] = (
+            rho * draws[:, i_size] + math.sqrt(1.0 - rho**2) * draws[:, i_liq]
+        ) * (size_liquidity.liquidity_vol / root)
     return pd.DataFrame(
         np.hstack([styles, sectors]), index=dates, columns=list(PLANTED_FACTOR_CODES)
     )
@@ -242,11 +287,20 @@ def _exposure_frame(exposures) -> pd.DataFrame:
     ).fillna(0.0)
 
 
-@lru_cache(maxsize=1)
-def _universe_exposures() -> pd.DataFrame:
+def _exposure_model(neutralize: bool):
+    """The Batch 1 model exposures are built with; ``neutralize=False``
+    drops its neutralizations (raw LIQUIDITY, as before 1.1.0)."""
     model = active_model_version(as_of=_EXPOSURE_AS_OF)
+    if neutralize:
+        return model
+    params = {**model.estimation_parameters, "neutralize": {}}
+    return model.model_copy(update={"estimation_parameters": params})
+
+
+@lru_cache(maxsize=2)
+def _universe_exposures(neutralize: bool = True) -> pd.DataFrame:
     snaps = fixture_universe(list(ESTIMATION_UNIVERSE), as_of=_EXPOSURE_AS_OF)
-    return _exposure_frame(build_security_exposures(snaps, model=model))
+    return _exposure_frame(build_security_exposures(snaps, model=_exposure_model(neutralize)))
 
 
 def _snapshot_for(symbol: str):
@@ -255,32 +309,36 @@ def _snapshot_for(symbol: str):
     )
 
 
-@lru_cache(maxsize=1024)
-def _extra_exposure(symbol: str) -> tuple[float, ...]:
+@lru_cache(maxsize=2048)
+def _extra_exposure(symbol: str, neutralize: bool = True) -> tuple[float, ...]:
     """Exposures of a non-universe symbol, z-scored against universe + itself.
 
     One symbol at a time, so a holding's synthetic prices never depend on which
     other holdings were requested.
     """
-    model = active_model_version(as_of=_EXPOSURE_AS_OF)
     snaps = fixture_universe(list(ESTIMATION_UNIVERSE), as_of=_EXPOSURE_AS_OF)
-    frame = _exposure_frame(build_security_exposures([*snaps, _snapshot_for(symbol)], model=model))
+    frame = _exposure_frame(
+        build_security_exposures(
+            [*snaps, _snapshot_for(symbol)], model=_exposure_model(neutralize)
+        )
+    )
     return tuple(float(v) for v in frame.loc[symbol])
 
 
-def fixture_exposures(symbols: Sequence[str]) -> pd.DataFrame:
+def fixture_exposures(symbols: Sequence[str], *, neutralize: bool = True) -> pd.DataFrame:
     """Fixture exposures (symbols x EXPOSURE_CODES) used to plant returns.
 
     Universe names use the universe-only cross-section, so these are the
-    exposures an estimator on the universe sees.
+    exposures an estimator on the universe sees. ``neutralize=False`` gives
+    them without the model's neutralizations (raw LIQUIDITY).
     """
-    universe = _universe_exposures()
+    universe = _universe_exposures(neutralize)
     rows = {}
     for symbol in _normalize_symbols(symbols):
         if symbol in universe.index:
             rows[symbol] = universe.loc[symbol].to_numpy()
         else:
-            rows[symbol] = np.array(_extra_exposure(symbol))
+            rows[symbol] = np.array(_extra_exposure(symbol, neutralize))
     return pd.DataFrame.from_dict(rows, orient="index", columns=list(EXPOSURE_CODES))
 
 
@@ -302,6 +360,7 @@ def synthetic_returns(
     window: int = DEFAULT_WINDOW,
     seed: int = DEFAULT_SEED,
     specific_scale: float = 1.0,
+    size_liquidity: CorrelatedSizeLiquidity | None = None,
 ) -> SyntheticReturns:
     """Deterministic synthetic daily returns: same inputs, same output.
 
@@ -313,15 +372,26 @@ def synthetic_returns(
     ``specific_scale`` multiplies every specific vol (1.0, the default, is the
     prices everything else uses). Tests lower it to check that an estimator
     recovers factors the 50-name universe cannot tell apart at full noise
-    (SIZE/LIQUIDITY and MARKET/LOW_VOLATILITY exposures are ~0.94 correlated).
+    (MARKET/LOW_VOLATILITY exposures are ~0.93 correlated).
+
+    ``size_liquidity`` plants correlated, live-sized SIZE and LIQUIDITY
+    returns (``planted_factor_returns``) on the raw, un-neutralized LIQUIDITY
+    exposures (``fixture_exposures(neutralize=False)``), which is where those
+    sizes come from: on live prices, regressing on raw exposures gave
+    SIZE/LIQUIDITY returns of about 21%/24% a year correlated 0.9; the same
+    returns seen through neutralized exposures are a smaller LIQUIDITY factor
+    weakly (negatively) correlated with SIZE. ``exposures`` is then the raw
+    exposures the returns were planted on. None, the default, keeps the
+    independent returns on the model's own exposures that every other caller
+    uses.
     """
     _check_window(window)
     if not math.isfinite(specific_scale) or specific_scale < 0:
         raise ValueError(f"specific_scale must be >= 0, got {specific_scale!r}")
     syms = _normalize_symbols(symbols)
     dates = _business_dates(as_of or date.today().isoformat(), window)
-    factors = planted_factor_returns(dates, seed=seed)
-    exposures = fixture_exposures(syms)
+    factors = planted_factor_returns(dates, seed=seed, size_liquidity=size_liquidity)
+    exposures = fixture_exposures(syms, neutralize=size_liquidity is None)
     vols = planted_specific_vols(syms) * float(specific_scale)
 
     loadings = factors.copy()

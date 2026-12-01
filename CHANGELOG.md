@@ -97,6 +97,12 @@ remains `tradingagents` for backward compatibility.
 
 - CLI, distribution name, and docs rebranded to AlphaDesk; `alphadesk` is the
   primary console command with `tradingagents` kept as a back-compat alias.
+- **Factor exposures: LIQUIDITY is neutralized against SIZE.** The Liquidity
+  exposure is now liquidity beyond what market cap explains (the residual of a
+  cross-sectional regression on Size, re-z-scored), in factor-exposures and
+  factor-risk alike, so large-cap books no longer show large, opposite-signed
+  Size and Liquidity risk. The Batch 1 model moves to 1.1.0; an existing
+  database archives its 1.0.0 model and activates 1.1.0 on first use.
 
 ## [0.3.1] — 2026-07-05
 

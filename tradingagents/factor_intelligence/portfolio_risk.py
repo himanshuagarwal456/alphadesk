@@ -98,7 +98,7 @@ ILLUSTRATIVE_DISCLOSURE = (
     "Illustrative: synthetic prices. This risk model was estimated on seeded "
     "synthetic (fixture) prices, not market data, so these numbers show how the "
     "model works, not the real risk of this book. On these prices the model "
-    "separates some style factors poorly (SIZE, LIQUIDITY and LOW_VOLATILITY), "
+    "separates some style factors poorly (LOW_VOLATILITY, MARKET and LIQUIDITY), "
     "so the split of risk among style factors is not reliable."
 )
 RETURNS_BASED_EXPOSURES_DISCLOSURE = (

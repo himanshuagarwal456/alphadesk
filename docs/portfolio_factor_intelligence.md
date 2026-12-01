@@ -1069,6 +1069,24 @@ open or was bent:
   §22 scheduled pipeline.
 - **UI.** The risk view is on the Portfolio view and loads on its own; the
   Settings "Load factor exposures" button (Batch 1) is unchanged.
+- **LIQUIDITY is neutralized against SIZE** (§8 step 6), in the shared Batch 1
+  exposure code, so factor-exposures and the risk view mean the same thing by
+  it: liquidity beyond what market cap explains. Over the cross-section the
+  standardization is fitted on (the estimation universe for risk, the book
+  plus peers for factor-exposures), the LIQUIDITY score is regressed on the
+  SIZE score by equal-weighted OLS with an intercept and replaced by the
+  residual, z-scored again. The fit is stored with the standardization, so a
+  holding outside the universe is scored with the universe's fit. Below 5
+  names (as for winsorizing) nothing is neutralized, and that is recorded.
+  Without it the two exposures correlate -0.94 among the 50 large caps and
+  the regression split one size move between them (estimated returns
+  correlated about 0.9), so large-cap books showed large, opposite-signed
+  SIZE and LIQUIDITY contributions. Neutralizing re-expresses the same
+  exposures, so total volatility does not change, only its split. Batch 1's
+  model is 1.1.0 (`neutralize: {"LIQUIDITY": "SIZE"}`); a database whose
+  active Batch 1 model has other parameters activates 1.1.0 on first use and
+  archives the old one. LOW_VOLATILITY and MARKET exposures are collinear too
+  (-0.93) and are left as they are.
 - **Defaults** (recorded on the version): 504 trading days of history,
   covariance half-life 90 days, specific-risk half-life 180 days, covariance
   shrinkage 0.1 toward the equal-weighted covariance of the same window
@@ -1083,16 +1101,16 @@ open or was bent:
   through market and style exposures estimated from their own returns, and
   flagged low-confidence.
 
-Known limits: on fixture prices some style factors are separated poorly
-(estimated vs planted factor returns correlate 0.32 for LIQUIDITY, 0.44 for
-SIZE, 0.52 for LOW_VOLATILITY), so the illustrative label says the split among
-style factors is not reliable. On live prices, SIZE and LIQUIDITY exposures
-are nearly collinear among the 50 large caps (their estimated factor returns
-correlate about 0.9), so a large-cap book shows large, opposite-signed SIZE
-and LIQUIDITY contributions, with LIQUIDITY often the largest factor. The
-earlier overstatement of total volatility (30–50% on live prices) came from
-shrinking the covariance toward its diagonal, which broke that hedge; the
-window target fixes the level, not the split between the two factors.
+Known limits: on fixture prices MARKET and LOW_VOLATILITY are separated
+poorly (estimated vs planted factor returns correlate 0.73 and 0.52; their
+exposures correlate -0.93), and LIQUIDITY somewhat (0.69; SIZE 0.84), so the
+illustrative label says the split among style factors is not reliable. On live
+prices (2026-11-30) LIQUIDITY is at most about 1% of the risk of the four books
+checked (it was up to 50% of a large-cap book before neutralization), and
+total volatility reads 1.01–1.13× the realized EWMA-90 volatility of the same
+weights. The MARKET/LOW_VOLATILITY overlap still shows in an index fund's
+returns-based exposures: an SPY-only book puts about 41% of its risk on
+LOW_VOLATILITY.
 
 ### Batch 3 — Benchmark and Attribution
 

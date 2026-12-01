@@ -172,6 +172,54 @@ def test_universe_exposures_identify_every_planted_factor() -> None:
     assert corr.min() > 0.25
 
 
+def test_default_planted_factor_returns_are_unchanged() -> None:
+    # The draws the demo's planted returns have always come from, in order.
+    dates = pd.bdate_range(end=AS_OF, periods=300)
+    rng = np.random.default_rng(prices.DEFAULT_SEED)
+    common = rng.normal(0.0003, 0.009, 300)
+    sectors = common[:, None] + rng.normal(0.0, 0.005, (300, len(ESTIMATED_SECTOR_CODES)))
+    style_vols = [prices._STYLE_DAILY_VOL[c] for c in prices.STYLE_FACTOR_CODES]
+    styles = rng.standard_normal((300, len(prices.STYLE_FACTOR_CODES))) * style_vols
+    expected = np.hstack([styles, sectors])
+    assert np.array_equal(prices.planted_factor_returns(dates).to_numpy(), expected)
+    assert np.array_equal(
+        prices.planted_factor_returns(dates, size_liquidity=None).to_numpy(), expected
+    )
+
+
+def test_correlated_size_liquidity_option_plants_a_live_sized_pair_on_raw_exposures() -> None:
+    pair = prices.CorrelatedSizeLiquidity()
+    assert (pair.correlation, pair.size_vol, pair.liquidity_vol) == (0.9, 0.21, 0.24)
+    default = prices.synthetic_returns(UNIVERSE, as_of=AS_OF)
+    synth = prices.synthetic_returns(UNIVERSE, as_of=AS_OF, size_liquidity=pair)
+
+    factors = synth.factor_returns
+    others = [c for c in prices.PLANTED_FACTOR_CODES if c not in ("SIZE", "LIQUIDITY")]
+    assert np.array_equal(factors[others].to_numpy(), default.factor_returns[others].to_numpy())
+    assert factors["SIZE"].corr(factors["LIQUIDITY"]) == pytest.approx(0.9, abs=0.03)
+    annual = factors[["SIZE", "LIQUIDITY"]].std() * math.sqrt(prices.TRADING_DAYS_PER_YEAR)
+    assert annual.to_numpy() == pytest.approx([0.21, 0.24], rel=0.1)
+    assert np.array_equal(synth.specific_returns.to_numpy(), default.specific_returns.to_numpy())
+
+    # Planted on the raw (un-neutralized) LIQUIDITY exposures, where
+    # live-sized SIZE/LIQUIDITY returns come from; every other exposure is
+    # the model's own.
+    raw = prices.fixture_exposures(UNIVERSE, neutralize=False)
+    assert synth.exposures.equals(raw)
+    assert raw["SIZE"].corr(raw["LIQUIDITY"]) < -0.9
+    assert default.exposures.equals(prices.fixture_exposures(UNIVERSE))
+    assert abs(default.exposures["SIZE"].corr(default.exposures["LIQUIDITY"])) < 0.05
+    assert np.array_equal(
+        raw.drop(columns="LIQUIDITY").to_numpy(),
+        default.exposures.drop(columns="LIQUIDITY").to_numpy(),
+    )
+
+    with pytest.raises(ValueError):
+        prices.CorrelatedSizeLiquidity(correlation=1.5)
+    with pytest.raises(ValueError):
+        prices.CorrelatedSizeLiquidity(size_vol=-0.1)
+
+
 def test_short_history_fixture_symbol_has_fewer_than_60_returns() -> None:
     assert SHORT_HISTORY_FIXTURES and all(n < 60 for n in SHORT_HISTORY_FIXTURES.values())
     symbol, n = next(iter(SHORT_HISTORY_FIXTURES.items()))

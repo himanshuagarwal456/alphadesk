@@ -1,13 +1,37 @@
-"""Exposure normalization and security/portfolio aggregation (Batch 1)."""
+"""Exposure normalization and security/portfolio aggregation (Batch 1).
+
+Exposures follow §8: descriptors are winsorized, median-filled and z-scored
+over a cross-section, averaged into style scores (SIZE and LOW_VOLATILITY
+inverted), then neutralized where the model says so, then sector dummies are
+added.
+
+Neutralization (the model's ``estimation_parameters["neutralize"]``, e.g.
+``{"LIQUIDITY": "SIZE"}``): over the same cross-section, the factor's score is
+regressed on the other factor's score by equal-weighted OLS with an
+intercept, and the factor's exposure becomes the residual, z-scored again
+with the residual's mean and standard deviation. So LIQUIDITY means
+"liquidity beyond what size explains", and is uncorrelated with SIZE across
+the cross-section it was fitted on. Average dollar volume and market cap are
+nearly collinear among large caps (exposures correlate about -0.94 without
+this), which let a factor-return regression split one size move between the
+two and made their risk contributions large, opposite-signed and unstable.
+The fit (slope, intercept, residual moments) is part of the fitted
+standardization, so a security scored later is neutralized with the
+cross-section's fit and moves no one else. Below ``MIN_CROSS_SECTION`` (5)
+names, as for winsorizing, nothing is neutralized and the standardization
+records why.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections import defaultdict
 from dataclasses import dataclass
 
 from tradingagents.factor_intelligence.catalog import default_factor_definitions
 from tradingagents.factor_intelligence.characteristics import (
+    MIN_CROSS_SECTION,
     compute_characteristics,
     impute_with_median,
     mean_ignore_none,
@@ -68,6 +92,8 @@ _STYLE_COMPOSITES: dict[str, list[str]] = {
     "DIVIDEND_YIELD": ["DIVIDEND_YIELD"],
     "MARKET": ["MARKET_BETA"],
 }
+# Style scores that are inverted after averaging.
+_INVERTED = frozenset({"SIZE", "LOW_VOLATILITY"})
 
 
 @dataclass(frozen=True)
@@ -99,13 +125,126 @@ class DescriptorStandardization:
 
 
 @dataclass(frozen=True)
+class FactorNeutralization:
+    """``factor``'s score neutralized against ``against``'s, fitted on a
+    cross-section of ``names`` securities.
+
+    Equal-weighted OLS with intercept of the factor's score s on the other
+    factor's score a: s = intercept + slope * a + residual. The factor's
+    exposure is the residual z-scored with ``residual_moments`` (its mean and
+    population standard deviation over the cross-section).
+
+    When ``skipped_reason`` is set (fewer than ``MIN_CROSS_SECTION`` names),
+    nothing was fitted and the score is left as it is.
+    """
+
+    factor: str
+    against: str
+    names: int
+    intercept: float | None = None
+    slope: float | None = None
+    residual_moments: tuple[float, float] | None = None
+    skipped_reason: str | None = None
+
+    @property
+    def applied(self) -> bool:
+        return self.skipped_reason is None
+
+    def neutralize(self, score: float, against_score: float) -> float:
+        if not self.applied or self.intercept is None or self.slope is None:
+            return score
+        residual = score - self.intercept - self.slope * against_score
+        if self.residual_moments is None:
+            return 0.0
+        mean, std = self.residual_moments
+        return (residual - mean) / std
+
+
+def fit_neutralization(
+    factor: str, against: str, scores: list[float], against_scores: list[float]
+) -> FactorNeutralization:
+    """Fit ``factor``'s neutralization against ``against`` on one cross-section
+    (``scores[i]`` and ``against_scores[i]`` belong to the same security)."""
+    if len(scores) != len(against_scores):
+        raise ValueError("scores and against_scores must have one value per security")
+    n = len(scores)
+    if n < MIN_CROSS_SECTION:
+        return FactorNeutralization(
+            factor=factor,
+            against=against,
+            names=n,
+            skipped_reason=(
+                f"{n} names in the cross-section, fewer than {MIN_CROSS_SECTION}: "
+                f"{factor} is not neutralized against {against}"
+            ),
+        )
+    mean_a = sum(against_scores) / n
+    mean_s = sum(scores) / n
+    var_a = sum((a - mean_a) ** 2 for a in against_scores) / n
+    cov = sum((a - mean_a) * (v - mean_s) for a, v in zip(against_scores, scores, strict=True)) / n
+    # A constant ``against`` explains nothing (zscore_moments' tolerance).
+    slope = cov / var_a if var_a > 1e-12 else 0.0
+    intercept = mean_s - slope * mean_a
+    residuals = [v - intercept - slope * a for v, a in zip(scores, against_scores, strict=True)]
+    return FactorNeutralization(
+        factor=factor,
+        against=against,
+        names=n,
+        intercept=intercept,
+        slope=slope,
+        residual_moments=zscore_moments(residuals),
+    )
+
+
+@dataclass(frozen=True)
 class ExposureStandardization:
     """Per-descriptor clip points, fill values, means and standard deviations
-    of the cross-section they were fitted on (``symbols``)."""
+    of the cross-section they were fitted on (``symbols``), and the
+    neutralizations fitted on the same cross-section, applied in order."""
 
     descriptors: dict[str, DescriptorStandardization]
     symbols: tuple[str, ...]
     winsorize_pct: float
+    neutralizations: tuple[FactorNeutralization, ...] = ()
+
+    def descriptor_zscores(self, row: dict[str, float | None]) -> dict[str, float]:
+        """One security's descriptor z-scores (``row``: descriptor -> raw value)."""
+        return {
+            code: float(desc.zscore(row.get(code)) or 0.0)
+            for code, desc in self.descriptors.items()
+        }
+
+    def style_scores(self, zscores: dict[str, float]) -> dict[str, float]:
+        """One security's style scores, neutralized: its style exposures."""
+        scores = _style_scores(zscores)
+        for fit in self.neutralizations:
+            scores[fit.factor] = fit.neutralize(scores[fit.factor], scores[fit.against])
+        return scores
+
+
+def _style_scores(zscores: dict[str, float]) -> dict[str, float]:
+    """Style composites from descriptor z-scores, before neutralization."""
+    scores: dict[str, float] = {}
+    for factor_code, desc_list in _STYLE_COMPOSITES.items():
+        score = _composite([zscores.get(d) for d in desc_list])
+        if score is None:
+            score = 0.0
+        # Size: smaller caps -> higher Size score (invert log cap).
+        # Low vol: lower vol/beta -> higher Low Volatility score.
+        if factor_code in _INVERTED:
+            score = -score
+        scores[factor_code] = float(score)
+    return scores
+
+
+def neutralization_pairs(model: FactorModelVersion) -> list[tuple[str, str]]:
+    """(factor, against) pairs the model neutralizes, in order."""
+    pairs = list((model.estimation_parameters or {}).get("neutralize", {}).items())
+    for factor, against in pairs:
+        unknown = {factor, against} - set(_STYLE_COMPOSITES)
+        if unknown or factor == against:
+            raise ValueError(f"cannot neutralize {factor!r} against {against!r}")
+    return pairs
 
 
 def _characteristic_rows(
@@ -126,7 +265,8 @@ def fit_exposure_standardization(
     model: FactorModelVersion,
     winsorize_pct: float = 0.025,
 ) -> ExposureStandardization:
-    """Fit the descriptor standardization on ``snapshots``' cross-section."""
+    """Fit the descriptor standardization on ``snapshots``' cross-section, and
+    the model's neutralizations (``neutralization_pairs``) on the same one."""
     char_rows = _characteristic_rows(snapshots, model)
     descriptors: dict[str, DescriptorStandardization] = {}
     for code in sorted({k for row in char_rows for k in row}):
@@ -139,11 +279,23 @@ def fit_exposure_standardization(
             fill=median_fill(clipped),
             moments=zscore_moments(filled),
         )
-    return ExposureStandardization(
+    standardization = ExposureStandardization(
         descriptors=descriptors,
         symbols=tuple(s.symbol for s in snapshots),
         winsorize_pct=winsorize_pct,
     )
+    # Neutralize over the same cross-section, each fit on the scores the
+    # earlier fits left (as ``style_scores`` applies them).
+    scores = [_style_scores(standardization.descriptor_zscores(row)) for row in char_rows]
+    fits: list[FactorNeutralization] = []
+    for factor, against in neutralization_pairs(model):
+        fit = fit_neutralization(
+            factor, against, [r[factor] for r in scores], [r[against] for r in scores]
+        )
+        fits.append(fit)
+        for r in scores:
+            r[factor] = fit.neutralize(r[factor], r[against])
+    return dataclasses.replace(standardization, neutralizations=tuple(fits))
 
 
 def standardize_security_exposures(
@@ -161,11 +313,8 @@ def standardize_security_exposures(
     factors = {f.code: f for f in (model.factor_definitions or default_factor_definitions())}
     out: list[SecurityFactorExposure] = []
     for snap, row in zip(snapshots, _characteristic_rows(snapshots, model), strict=True):
-        zrow = {
-            code: float(desc.zscore(row.get(code)) or 0.0)
-            for code, desc in standardization.descriptors.items()
-        }
-        out.extend(_security_exposure_rows(snap, zrow, factors=factors, model=model))
+        scores = standardization.style_scores(standardization.descriptor_zscores(row))
+        out.extend(_security_exposure_rows(snap, scores, factors=factors, model=model))
     return out
 
 
@@ -188,28 +337,18 @@ def build_security_exposures(
 
 def _security_exposure_rows(
     snap: SecurityFundamentalSnapshot,
-    zscores: dict[str, float],
+    style_scores: dict[str, float],
     *,
     factors: dict[str, FactorDefinition],
     model: FactorModelVersion,
 ) -> list[SecurityFactorExposure]:
-    """Style composites from descriptor z-scores, then binary sector rows."""
+    """Style exposure rows from (neutralized) style scores, then binary sector rows."""
     out: list[SecurityFactorExposure] = []
     conf = snap.source_quality
-    for factor_code, desc_list in _STYLE_COMPOSITES.items():
+    for factor_code, score in style_scores.items():
         factor = factors.get(factor_code)
         if factor is None or not factor.id:
             continue
-        parts = [zscores.get(d) for d in desc_list]
-        score = _composite(parts)
-        if score is None:
-            score = 0.0
-        # Size: smaller caps -> higher Size score (invert log cap)
-        if factor_code == "SIZE":
-            score = -score
-        # Low vol: lower vol/beta -> higher Low Volatility score
-        if factor_code == "LOW_VOLATILITY":
-            score = -score
         out.append(
             SecurityFactorExposure(
                 model_version_id=model.id or "",

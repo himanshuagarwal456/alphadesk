@@ -19,12 +19,16 @@ from tradingagents.factor_intelligence.characteristics import (
     standardize,
     winsorize,
 )
-from tradingagents.factor_intelligence.exposures import build_security_exposures
+from tradingagents.factor_intelligence.exposures import (
+    build_security_exposures,
+    fit_exposure_standardization,
+)
 from tradingagents.factor_intelligence.factor_returns import (
     DEFAULT_CLIP_MADS,
     DEFAULT_MIN_NAMES,
     DEFAULT_WEIGHTING,
     FIXED_EXPOSURES_DISCLOSURE,
+    build_universe_exposures,
     clip_to_mad,
     estimate_factor_returns,
     estimate_universe_factor_returns,
@@ -75,6 +79,20 @@ def estimate(universe, planted):
 
 def _corr(a, b) -> float:
     return float(np.corrcoef(np.asarray(a, float), np.asarray(b, float))[0, 1])
+
+
+def _unneutralized_model():
+    """The Batch 1 model without its neutralizations (raw LIQUIDITY, as in 1.0.0)."""
+    model = active_model_version(as_of=AS_OF)
+    params = {**model.estimation_parameters, "neutralize": {}}
+    return model.model_copy(update={"estimation_parameters": params})
+
+
+@pytest.fixture(scope="module")
+def raw_universe():
+    return build_universe_exposures(
+        fixture_universe(UNIVERSE, as_of=AS_OF), model=_unneutralized_model()
+    )
 
 
 # --------------------------------------------------------------------------
@@ -155,6 +173,62 @@ def test_holding_is_standardized_with_the_universe_statistics(universe) -> None:
     assert pooled_market != pytest.approx(both.loc["NEWIPO", "MARKET"])
 
 
+def test_liquidity_is_the_rezscored_residual_of_an_ols_on_size(universe, raw_universe) -> None:
+    frame, raw = universe.frame(), raw_universe.frame()
+    # Without neutralization LIQUIDITY and SIZE are nearly collinear on the
+    # universe; with it they are uncorrelated.
+    assert _corr(raw["SIZE"], raw["LIQUIDITY"]) < -0.9
+    assert abs(_corr(frame["SIZE"], frame["LIQUIDITY"])) <= 0.05
+    # Only LIQUIDITY moves.
+    others = [c for c in frame.columns if c != "LIQUIDITY"]
+    assert np.array_equal(frame[others].to_numpy(), raw[others].to_numpy())
+
+    # The fit: an equal-weighted OLS with intercept of the LIQUIDITY score on
+    # the SIZE score over the universe, and the residual's moments.
+    (fit,) = universe.standardization.neutralizations
+    assert (fit.factor, fit.against, fit.names, fit.applied) == ("LIQUIDITY", "SIZE", 50, True)
+    assert fit.skipped_reason is None
+    slope, intercept = np.polyfit(raw["SIZE"], raw["LIQUIDITY"], 1)
+    assert fit.slope == pytest.approx(slope, rel=1e-9)
+    assert fit.intercept == pytest.approx(intercept, abs=1e-12)
+    resid = raw["LIQUIDITY"] - intercept - slope * raw["SIZE"]
+    assert fit.residual_moments == pytest.approx((resid.mean(), resid.std(ddof=0)), abs=1e-12)
+    expected = (resid - resid.mean()) / resid.std(ddof=0)
+    assert np.allclose(frame["LIQUIDITY"], expected, rtol=0, atol=1e-12)
+    assert abs(frame["LIQUIDITY"].mean()) < 1e-12
+    assert frame["LIQUIDITY"].std(ddof=0) == pytest.approx(1.0)
+
+
+def test_a_holding_is_neutralized_with_the_universe_fit(universe, raw_universe) -> None:
+    newipo = fixture_snapshot("NEWIPO", as_of=AS_OF)
+    unknown = synthetic_snapshot_from_position("ZZZT", as_of=AS_OF, market_value=2e5)
+    both = holding_exposures([newipo, unknown], universe)
+    alone = holding_exposures([newipo], universe)
+    assert both.loc["NEWIPO", "LIQUIDITY"] == alone.loc["NEWIPO", "LIQUIDITY"]
+
+    # Scored with the universe's descriptor statistics, then the universe's
+    # slope, intercept and residual moments.
+    (fit,) = universe.standardization.neutralizations
+    mean, std = fit.residual_moments
+    raw = holding_exposures([newipo, unknown], raw_universe)
+    for symbol in ("NEWIPO", "ZZZT"):
+        resid = raw.loc[symbol, "LIQUIDITY"] - fit.intercept - fit.slope * raw.loc[symbol, "SIZE"]
+        assert both.loc[symbol, "LIQUIDITY"] == pytest.approx((resid - mean) / std, abs=1e-12)
+        assert both.loc[symbol, "SIZE"] == raw.loc[symbol, "SIZE"]
+
+    # Adding holdings moves no one else's exposures: the universe's are
+    # rebuilt unchanged, and a universe name scores as in the matrix.
+    assert np.array_equal(fixture_universe_exposures(as_of=AS_OF).matrix, universe.matrix)
+    assert holding_exposures([fixture_snapshot("AAPL", as_of=AS_OF)], universe).loc[
+        "AAPL", "LIQUIDITY"
+    ] == universe.frame().loc["AAPL", "LIQUIDITY"]
+    # Refitting with the holdings in the cross-section would give another fit.
+    pooled = fit_exposure_standardization(
+        [*fixture_universe(UNIVERSE, as_of=AS_OF), newipo, unknown], model=universe.model
+    )
+    assert pooled.neutralizations[0].slope != pytest.approx(fit.slope)
+
+
 # --------------------------------------------------------------------------
 # Recovery on fixture prices
 
@@ -162,9 +236,9 @@ def test_holding_is_standardized_with_the_universe_statistics(universe) -> None:
 def test_low_noise_fixture_prices_recover_every_planted_factor(universe) -> None:
     """The planted model at 1/10 of its specific noise, without the MAD clip.
 
-    At full noise the 50 names can't separate SIZE from LIQUIDITY or MARKET
-    from LOW_VOLATILITY (their exposures correlate at about -0.94), for any
-    estimator; with less noise every planted factor comes back. The clip is
+    At full noise the 50 names separate MARKET from LOW_VOLATILITY poorly
+    (their exposures correlate at about -0.93), for any estimator; with less
+    noise every planted factor comes back. The clip is
     off because on low-noise days the MAD is small enough for a 5-MAD clip to
     cut factor-driven returns; it is tested at full noise below.
     """
@@ -198,6 +272,35 @@ def test_full_noise_estimates_are_unbiased_with_default_parameters(planted, esti
     # Well-identified factors are recovered even at full noise.
     for code in ("MOMENTUM", "GROWTH", *ESTIMATED_SECTOR_CODES):
         assert _corr(estimated[code], planted.factor_returns[code]) > 0.8, code
+
+
+def test_size_and_liquidity_returns_are_told_apart_on_fixture_prices(planted, estimate) -> None:
+    # With LIQUIDITY neutralized against SIZE the regression no longer splits
+    # one size move between the two: their estimated returns correlated 0.79
+    # before, and recovery was 0.44 (SIZE) and 0.32 (LIQUIDITY).
+    estimated = estimate.factor_returns_frame()
+    assert abs(_corr(estimated["SIZE"], estimated["LIQUIDITY"])) < 0.5
+    assert _corr(estimated["SIZE"], planted.factor_returns["SIZE"]) > 0.75
+    assert _corr(estimated["LIQUIDITY"], planted.factor_returns["LIQUIDITY"]) > 0.6
+
+
+def test_a_live_sized_pair_reads_collinear_on_raw_exposures_and_not_on_neutralized_ones(
+    universe, raw_universe
+) -> None:
+    # Planted SIZE/LIQUIDITY returns correlated 0.9 at about 21%/24% a year,
+    # on raw exposures. Regressing on raw exposures shows the pair as planted
+    # (live prices showed this); on the model's neutralized exposures, the
+    # LIQUIDITY factor is the small part size doesn't explain.
+    pair = prices.CorrelatedSizeLiquidity()
+    synth = prices.synthetic_returns(UNIVERSE, as_of=AS_OF, size_liquidity=pair)
+    raw = estimate_universe_factor_returns(synth.returns, raw_universe).factor_returns_frame()
+    assert _corr(raw["SIZE"], raw["LIQUIDITY"]) > 0.85
+    vols = raw[["SIZE", "LIQUIDITY"]].std() * math.sqrt(252)
+    assert vols.to_numpy() == pytest.approx([0.21, 0.24], rel=0.15)
+
+    neutral = estimate_universe_factor_returns(synth.returns, universe).factor_returns_frame()
+    assert abs(_corr(neutral["SIZE"], neutral["LIQUIDITY"])) < 0.5
+    assert neutral["LIQUIDITY"].std() < 0.5 * raw["LIQUIDITY"].std()
 
 
 def test_full_noise_diagnostics_and_residuals(universe, planted, estimate) -> None:

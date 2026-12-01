@@ -8,6 +8,7 @@ fail loudly, or to serve canned closes where a live path is under test.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import math
 from pathlib import Path
 
@@ -297,6 +298,62 @@ def test_factor_risk_uses_the_version_for_the_books_date_not_the_latest_active(
     assert version["effective_date"] == BOOK_DATE
     assert version["id"] != later.id
     assert estimate_calls == ["2026-11-30", BOOK_DATE]
+
+
+def test_planted_correlated_size_liquidity_leaves_liquidity_a_small_factor_of_megacap_tech(
+    api, monkeypatch
+) -> None:
+    # Live-sized SIZE/LIQUIDITY returns correlated 0.9 (about 21%/24% a
+    # year), planted on raw exposures, for the universe and the holdings alike.
+    monkeypatch.setattr(
+        prices,
+        "synthetic_returns",
+        functools.partial(
+            prices.synthetic_returns, size_liquidity=prices.CorrelatedSizeLiquidity()
+        ),
+    )
+    client, factory = api
+    saved = client.post(
+        "/v1/portfolios",
+        headers=_headers(),
+        json={
+            "activate": True,
+            "portfolio": {
+                "as_of": BOOK_DATE,
+                "base_currency": "USD",
+                "positions": [
+                    {"symbol": "AAPL", "quantity": 50, "current_price": 200},
+                    {"symbol": "MSFT", "quantity": 25, "current_price": 400},
+                    {"symbol": "NVDA", "quantity": 100, "current_price": 100},
+                    {"symbol": "GOOGL", "quantity": 50, "current_price": 200},
+                ],
+            },
+        },
+    )
+    assert saved.status_code in {200, 201}, saved.text
+    resp = client.get("/v1/portfolios/current/factor-risk", headers=_headers())
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    weights = {h["symbol"]: h["portfolio_weight"] for h in body["holding_contributions"]}
+    assert weights == pytest.approx(dict.fromkeys(("AAPL", "MSFT", "NVDA", "GOOGL"), 0.25))
+
+    share = {c["factor_code"]: c["percentage_of_total_risk"] for c in body["factor_contributions"]}
+    top = max(share, key=lambda code: abs(share[code]))
+    assert top != "LIQUIDITY", share
+    assert abs(share["LIQUIDITY"]) <= 0.10, share
+    # The book is large-cap: SIZE carries the size risk, once.
+    assert top == "SIZE"
+    exposure = {c["factor_code"]: c["exposure"] for c in body["factor_contributions"]}
+    assert exposure["SIZE"] < -1.5 and abs(exposure["LIQUIDITY"]) < 1.0
+
+    # The stored version saw the pair through neutralized exposures: not collinear.
+    with factory.session_scope() as session:
+        stored = FactorIntelligenceService(session, workspace_id="x").load_risk_model(
+            body["model_version"]["id"]
+        )
+    fr = stored.factor_returns
+    assert abs(fr["SIZE"].corr(fr["LIQUIDITY"])) < 0.5
+    assert body["model_version"]["parameters"]["exposure_neutralize"] == {"LIQUIDITY": "SIZE"}
 
 
 def _own_diagonal_covariance(frame, **kw):

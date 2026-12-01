@@ -24,9 +24,14 @@ from sqlalchemy import create_engine, inspect, select
 
 from tradingagents.dataflows import stockstats_utils
 from tradingagents.factor_intelligence import prices, risk_model as risk_models
-from tradingagents.factor_intelligence.catalog import MODEL_NAME, active_model_version
+from tradingagents.factor_intelligence.catalog import (
+    MODEL_NAME,
+    MODEL_VERSION,
+    NEUTRALIZE,
+    active_model_version,
+)
 from tradingagents.factor_intelligence.factor_returns import FIXED_EXPOSURES_DISCLOSURE
-from tradingagents.factor_intelligence.schemas import ModelStatus
+from tradingagents.factor_intelligence.schemas import FactorModelVersion, ModelStatus
 from tradingagents.factor_intelligence.service import (
     FactorIntelligenceService,
     RiskModelValidationError,
@@ -171,6 +176,7 @@ def test_risk_version_records_its_parameters() -> None:
     assert p["price_source"] == "fixture"
     assert p["illustrative"] is True
     assert p["fixed_fundamentals_disclosure"] == FIXED_EXPOSURES_DISCLOSURE
+    assert p["exposure_neutralize"] == {"LIQUIDITY": "SIZE"} == NEUTRALIZE
     live = risk_models.new_risk_model_version(DAY_2, "live").estimation_parameters
     assert live["price_source"] == "live" and live["illustrative"] is False
     json.dumps(p, allow_nan=False)
@@ -192,6 +198,19 @@ def test_version_id_comes_from_name_methodology_date_source_and_parameters(
         return {**real(price_source, **kw), "covariance_half_life_days": 60.0}
 
     monkeypatch.setattr(risk_models, "risk_model_parameters", tweaked)
+    assert risk_models.risk_model_version_id(DAY_2, "fixture") != vid
+
+
+def test_the_exposure_neutralization_is_part_of_the_risk_version_id(monkeypatch) -> None:
+    vid = risk_models.risk_model_version_id(DAY_2, "fixture")
+    real = risk_models.risk_model_parameters
+
+    def before_neutralization(price_source, **kw):
+        params = real(price_source, **kw)
+        del params["exposure_neutralize"]
+        return params
+
+    monkeypatch.setattr(risk_models, "risk_model_parameters", before_neutralization)
     assert risk_models.risk_model_version_id(DAY_2, "fixture") != vid
 
 
@@ -490,6 +509,98 @@ def test_batch1_lookup_and_catalog_are_scoped_by_name(db: SessionFactory) -> Non
         assert repo.get_active_model(risk_models.RISK_MODEL_NAME).id == risk.id
         assert {m.id for m in svc.list_models()} == {batch1.id, risk.id}
         assert len(session.scalars(select(FactorModelVersionRow)).all()) == 2
+
+
+def _batch1_1_0_0(as_of: str) -> FactorModelVersion:
+    """The Batch 1 model as stored before 1.1.0: no neutralization."""
+    current = active_model_version(as_of=as_of)
+    params = {k: v for k, v in current.estimation_parameters.items() if k != "neutralize"}
+    return FactorModelVersion(
+        name=MODEL_NAME,
+        version="1.0.0",
+        universe=current.universe,
+        effective_date=as_of,
+        methodology_version=current.methodology_version,
+        data_cutoff=as_of,
+        factor_definitions=current.factor_definitions,
+        estimation_parameters=params,
+        status=ModelStatus.ACTIVE,
+    )
+
+
+def test_ensure_catalog_activates_1_1_0_over_a_stored_1_0_0_and_archives_it(
+    db: SessionFactory,
+) -> None:
+    with db.session_scope() as session:
+        old = FactorIntelligenceRepository(session).save_model(_batch1_1_0_0(DAY_1))
+    assert old.status == ModelStatus.ACTIVE and old.version == "1.0.0"
+
+    with db.session_scope() as session:
+        current = _service(session).ensure_catalog(as_of=DAY_2)
+    assert current.id != old.id
+    assert current.version == MODEL_VERSION == "1.1.0"
+    assert current.estimation_parameters["neutralize"] == {"LIQUIDITY": "SIZE"}
+    assert current.status == ModelStatus.ACTIVE
+    with db.session_scope() as session:
+        repo = FactorIntelligenceRepository(session)
+        # Neither is deleted; the old one is archived.
+        assert repo.get_model(old.id).status == ModelStatus.ARCHIVED
+        assert repo.get_model(current.id).status == ModelStatus.ACTIVE
+        assert repo.get_active_model(MODEL_NAME).id == current.id
+        assert {m.id for m in repo.list_models(MODEL_NAME)} == {old.id, current.id}
+
+    # Once current, it is kept: another date or call makes nothing new.
+    with db.session_scope() as session:
+        svc = _service(session)
+        assert svc.ensure_catalog(as_of="2026-11-30").id == current.id
+        assert svc.ensure_catalog().id == current.id
+        assert len(FactorIntelligenceRepository(session).list_models(MODEL_NAME)) == 2
+
+
+def test_factor_exposures_reports_the_1_1_0_model_on_a_db_holding_1_0_0(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from tradingagents.api.app import create_app
+
+    url = f"sqlite:///{tmp_path / 'upgrade.db'}"
+    factory = SessionFactory(create_engine_from_url(url))
+    factory.create_all()
+    with factory.session_scope() as session:
+        old = FactorIntelligenceRepository(session).save_model(_batch1_1_0_0(DAY_1))
+
+    client = TestClient(create_app(database_url=url))
+    headers = {"X-Workspace-Id": "ws_upgrade"}
+    saved = client.post(
+        "/v1/portfolios",
+        headers=headers,
+        json={
+            "activate": True,
+            "portfolio": {
+                "as_of": DAY_2,
+                "base_currency": "USD",
+                "positions": [
+                    {"symbol": "AAPL", "quantity": 10, "current_price": 200},
+                    {"symbol": "JPM", "quantity": 5, "current_price": 200},
+                ],
+            },
+        },
+    )
+    assert saved.status_code in {200, 201}, saved.text
+    resp = client.get("/v1/portfolios/current/factor-exposures", headers=headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    model = body["model_version"]
+    assert model["id"] != old.id
+    assert model["version"] == "1.1.0"
+    assert model["estimation_parameters"]["neutralize"] == {"LIQUIDITY": "SIZE"}
+    assert all(e["model_version_id"] == model["id"] for e in body["exposures"])
+    assert all(e["model_version_id"] == model["id"] for e in body["security_exposures"])
+    statuses = {m["id"]: m["status"] for m in client.get("/v1/factor-models", headers=headers).json()}
+    assert statuses == {old.id: "archived", model["id"]: "active"}
+    factory.engine.dispose()
 
 
 def test_factor_exposures_endpoint_keeps_the_batch1_model_after_a_risk_version_activates(

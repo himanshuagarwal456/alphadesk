@@ -31,7 +31,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from tradingagents.factor_intelligence.catalog import default_factor_definitions
+from tradingagents.factor_intelligence.catalog import NEUTRALIZE, default_factor_definitions
 from tradingagents.factor_intelligence.covariance import (
     FactorCovarianceEstimate,
     covariance_parameters,
@@ -107,6 +107,8 @@ def risk_model_parameters(
     params.update(specific_risk_parameters())
     params.update(
         {
+            # Batch 1 exposures neutralize these factors (factor -> against).
+            "exposure_neutralize": dict(NEUTRALIZE),
             "covariance_psd_repair": PSD_REPAIR_NOTE,
             "validation_thresholds": thresholds.as_dict(),
             "reconciliation_tolerance": RECONCILIATION_TOLERANCE,

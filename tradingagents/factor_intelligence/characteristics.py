@@ -10,6 +10,10 @@ from tradingagents.factor_intelligence.schemas import (
     SecurityFundamentalSnapshot,
 )
 
+# Below this many values a cross-section is too small to winsorize (or, in
+# exposures.py, to neutralize one factor against another).
+MIN_CROSS_SECTION = 5
+
 # Descriptor codes used before composite factor scores.
 DESCRIPTOR_CODES = (
     "LOG_MARKET_CAP",
@@ -94,9 +98,10 @@ def compute_characteristics(
 def winsor_bounds(
     values: list[float | None], *, pct: float = 0.025
 ) -> tuple[float, float] | None:
-    """The (low, high) clip points ``winsorize`` uses, or None below 5 values."""
+    """The (low, high) clip points ``winsorize`` uses, or None below
+    ``MIN_CROSS_SECTION`` (5) values."""
     observed = sorted(v for v in values if v is not None and math.isfinite(v))
-    if len(observed) < 5:
+    if len(observed) < MIN_CROSS_SECTION:
         return None
     lo_i = min(len(observed) - 1, max(0, int(pct * len(observed))))
     hi_i = max(lo_i, min(len(observed) - 1, int((1 - pct) * len(observed)) - 1))

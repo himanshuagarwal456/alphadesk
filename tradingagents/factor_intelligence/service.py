@@ -77,6 +77,17 @@ class RiskModelBuildInProgressError(RuntimeError):
         self.version = version
 
 
+def _same_methodology(stored: FactorModelVersion, current: FactorModelVersion) -> bool:
+    """True when ``stored`` was made under ``current``'s version, methodology
+    and estimation parameters (compared as stored, i.e. as JSON)."""
+    return (
+        stored.version == current.version
+        and stored.methodology_version == current.methodology_version
+        and stored.estimation_parameters
+        == current.model_dump(mode="json")["estimation_parameters"]
+    )
+
+
 class FactorIntelligenceService:
     def __init__(self, session: Session, *, workspace_id: str):
         self._session = session
@@ -85,14 +96,36 @@ class FactorIntelligenceService:
 
     def ensure_catalog(self, *, as_of: str | None = None) -> FactorModelVersion:
         """The active Batch 1 exposure model (by name: a risk version never
-        stands in for it), created on first use."""
+        stands in for it), created on first use.
+
+        The stored active model is kept while its version, methodology and
+        estimation parameters are the current ones. Otherwise (e.g. a 1.0.0
+        model stored before 1.1.0 neutralized LIQUIDITY against SIZE) the
+        current version is stored and made active, and the old one is
+        archived. Nothing is deleted: exposures stored under the old model
+        keep its id.
+        """
+        current = active_model_version(as_of=as_of or date.today().isoformat())
         existing = self._repo.get_active_model(MODEL_NAME)
-        if existing is not None:
+        if existing is not None and _same_methodology(existing, current):
             return existing
-        model = active_model_version(as_of=as_of or date.today().isoformat())
-        for factor in model.factor_definitions:
+        for factor in current.factor_definitions:
             self._repo.upsert_factor(factor)
-        return self._repo.save_model(model)
+        stored = self._repo.save_model(current)
+        if stored.status != ModelStatus.ACTIVE:
+            # Only after a downgrade: the current id was archived by a newer
+            # version. Label exposures with it anyway; statuses only move forward.
+            logger.warning(
+                "Batch 1 model %s is stored %s; using it without reactivating",
+                stored.id,
+                stored.status.value,
+            )
+            return stored
+        for model in self._repo.list_models(MODEL_NAME):
+            if model.status == ModelStatus.ACTIVE and model.id != stored.id:
+                self._repo.set_model_status(model.id or "", ModelStatus.ACTIVE, ModelStatus.ARCHIVED)
+                logger.info("Batch 1 model %s archived; %s is active", model.id, stored.id)
+        return stored
 
     def list_factors(self) -> list[FactorDefinition]:
         self.ensure_catalog()
