@@ -50,6 +50,7 @@
       }
       const error = new Error(`${res.status}: ${detail}`);
       error.status = res.status;
+      error.retryAfter = res.headers.get("Retry-After");
       throw error;
     }
     if (res.status === 204) return null;
@@ -379,6 +380,32 @@
         </div>
         <div id="risk-body" style="margin-top:.75rem;"></div>
       </div>
+      <div class="panel" id="active-risk-panel">
+        <div class="risk-head">
+          <h2 style="margin:0;font-family:var(--font-display);font-size:1.25rem;">Active risk vs US large-cap proxy (50 stocks)</h2>
+          <span id="active-risk-badge"></span>
+        </div>
+        <div id="active-risk-body" style="margin-top:.75rem;"></div>
+      </div>
+      <div class="panel" id="attribution-panel">
+        <div class="risk-head">
+          <h2 style="margin:0;font-family:var(--font-display);font-size:1.25rem;">Attribution (realized)</h2>
+          <span id="attribution-badge"></span>
+        </div>
+        <p class="meta" style="margin:.35rem 0 0;">What explained the book's past returns, not predicted risk.</p>
+        <div class="attr-picker" id="attribution-picker" role="group" aria-label="Attribution period">
+          <button type="button" class="btn is-active" data-period="mtd" aria-pressed="true">MTD</button>
+          <button type="button" class="btn" data-period="qtd" aria-pressed="false">QTD</button>
+          <button type="button" class="btn" data-period="ytd" aria-pressed="false">YTD</button>
+          <button type="button" class="btn" data-period="custom" aria-pressed="false">Custom</button>
+        </div>
+        <form class="attr-custom" id="attribution-custom" hidden>
+          <div class="field"><label for="attr-start">Start</label><input type="date" id="attr-start" required /></div>
+          <div class="field"><label for="attr-end">End</label><input type="date" id="attr-end" /></div>
+          <button type="submit" class="btn-primary">Apply</button>
+        </form>
+        <div id="attribution-body" style="margin-top:.75rem;"></div>
+      </div>
       <div class="panel">
         <h2 style="margin:0 0 .75rem;font-family:var(--font-display);font-size:1.25rem;">Import CSV</h2>
         <div class="form-row field">
@@ -397,6 +424,10 @@
     // Started, not awaited: estimating a risk model can take a while, and the
     // rest of the view should not wait for it.
     loadPortfolioRisk(root.querySelector("#risk-panel"));
+    // Each section below loads its own route, also not awaited, so one slow
+    // or failing section never holds up another.
+    loadActiveRisk(root.querySelector("#active-risk-panel"));
+    setUpAttribution(root.querySelector("#attribution-panel"));
     try {
       const summary = await api("/v1/portfolios/current/summary");
       summaryEl.innerHTML = `
@@ -613,6 +644,442 @@
       </ul>`;
 
     return `${stats}${modelLine}${factorTable}${holdingTable}${unmodeledHtml}${lowConfidenceHtml}${disclosures}`;
+  }
+
+  // Batch 3 sections below the Risk panel: active risk against the benchmark
+  // and realized attribution. Each loads its own route when the view renders.
+  const ACTIVE_RISK_ROUTE = "/v1/portfolios/current/active-risk";
+  const ATTRIBUTION_ROUTE = "/v1/portfolios/current/factor-attribution";
+  const MAX_BUILD_WAITS = 60;
+
+  // While another request (often the Risk panel's) is still estimating the
+  // risk model for the book's date, these routes answer 503 with Retry-After.
+  // Wait as told and ask again, while the panel is still on screen.
+  async function fetchRiskRoute(path, panel, onWait) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await api(path);
+      } catch (err) {
+        const wait = Number(err.retryAfter);
+        if (err.status !== 503 || !(wait > 0) || attempt >= MAX_BUILD_WAITS || !panel.isConnected) {
+          throw err;
+        }
+        onWait(wait);
+        await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+      }
+    }
+  }
+
+  function buildWaitLine(what, wait) {
+    return `<div class="meta">${escapeHtml(what)} The risk model for this date is still being estimated; asking again in ${escapeHtml(wait)} s.</div>`;
+  }
+
+  function sectionErrorHtml(err, retryId) {
+    return `<div class="risk-error">${escapeHtml(err.message)}</div>
+      <div class="actions"><button type="button" class="btn" id="${retryId}">Retry</button></div>`;
+  }
+
+  const ILLUSTRATIVE_BADGE = `<span class="badge badge-warn">Illustrative: synthetic prices</span>`;
+
+  async function loadActiveRisk(panel) {
+    const body = panel.querySelector("#active-risk-body");
+    const badge = panel.querySelector("#active-risk-badge");
+    const loading = "Loading active risk…";
+    badge.innerHTML = "";
+    body.innerHTML = `<div class="meta">${loading}</div>`;
+    let report;
+    try {
+      report = await fetchRiskRoute(ACTIVE_RISK_ROUTE, panel, (wait) => {
+        body.innerHTML = buildWaitLine(loading, wait);
+      });
+    } catch (err) {
+      if (err.status === 404) {
+        body.innerHTML = empty("Import a CSV to see risk.");
+        return;
+      }
+      body.innerHTML = sectionErrorHtml(err, "active-risk-retry");
+      body.querySelector("#active-risk-retry").onclick = () => loadActiveRisk(panel);
+      return;
+    }
+    if (report.illustrative) badge.innerHTML = ILLUSTRATIVE_BADGE;
+    body.innerHTML = activeRiskHtml(report);
+  }
+
+  // Left offset and width, in % of the track, of a bar from zero (the
+  // track's middle) to `value`, on a scale where `max` fills half the track.
+  function barGeometry(value, max) {
+    const half = (Math.min(Math.abs(Number(value) || 0), max) / max) * 50;
+    return Number(value) < 0 ? { left: 50 - half, width: half } : { left: 50, width: half };
+  }
+
+  function barSpan(cls, value, max) {
+    const { left, width } = barGeometry(value, max);
+    return `<span class="xbar ${cls}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;"></span>`;
+  }
+
+  function exposureBarsHtml(rows) {
+    const max = Math.max(
+      1e-9,
+      ...rows.flatMap((c) => [Math.abs(Number(c.book_exposure) || 0), Math.abs(Number(c.benchmark_exposure) || 0)])
+    );
+    return `<div class="xbars" id="active-exposure-bars">
+      <div class="xbar-row xbar-head">
+        <div>Factor</div>
+        <div class="xbar-legend"><span><i class="xbar-key xbar-book"></i>Book</span><span><i class="xbar-key xbar-bench"></i>Benchmark</span></div>
+        <div class="num">Active</div>
+      </div>
+      ${rows
+        .map(
+          (c) => `<div class="xbar-row" title="${escapeHtml(
+            `${c.factor_name || c.factor_code}: book ${fmtNum(c.book_exposure)}, benchmark ${fmtNum(c.benchmark_exposure)}, active ${fmtNum(c.active_exposure)}; ${fmtRiskPct(c.percentage_of_tracking_error)} of tracking error`
+          )}">
+            <div class="xbar-name">${escapeHtml(c.factor_name || c.factor_code)}
+              <div class="meta">${escapeHtml(fmtNum(c.book_exposure))} vs ${escapeHtml(fmtNum(c.benchmark_exposure))}</div></div>
+            <div class="xbar-track" aria-hidden="true">
+              ${barSpan("xbar-book", c.book_exposure, max)}
+              ${barSpan("xbar-bench", c.benchmark_exposure, max)}
+            </div>
+            <div class="num xbar-active">${escapeHtml(fmtSigned(c.active_exposure))}</div>
+          </div>`
+        )
+        .join("")}
+    </div>
+    <p class="hint">Standardized exposures; bars run left (negative) or right (positive) from zero, on a scale where ±${escapeHtml(fmtNum(max))} fills the track. Active is book minus benchmark. Sorted by size of active exposure.</p>`;
+  }
+
+  // A return as a percentage, without a "-0.00%" for a tiny negative.
+  function fmtRet(value, digits = 2) {
+    if (value == null || Number.isNaN(Number(value))) return "—";
+    const n = Number(value);
+    return fmtRiskPct(Math.abs(n) < 0.5 * 10 ** -(digits + 2) ? 0 : n, digits);
+  }
+
+  function fmtSigned(value, digits = 2) {
+    if (value == null || Number.isNaN(Number(value))) return "—";
+    const n = Number(value);
+    return `${n > 0 ? "+" : ""}${n.toFixed(digits)}`;
+  }
+
+  function unmodeledRowsHtml(rows, side) {
+    return rows
+      .map(
+        (u) => `<tr>
+          <td><strong>${escapeHtml(u.symbol)}</strong></td>
+          <td>${escapeHtml(side)}</td>
+          <td class="num">${escapeHtml(u.weight == null ? "unknown" : fmtRiskPct(u.weight))}</td>
+          <td>${escapeHtml(u.reason)}${u.detail ? `<div class="meta">${escapeHtml(u.detail)}</div>` : ""}</td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  function coverageGapsHtml(prefix, unmodeled, benchmarkUnmodeled, lowConfidence) {
+    const gaps = unmodeled.length + benchmarkUnmodeled.length;
+    const unmodeledHtml = gaps
+      ? `<div class="table-scroll"><table class="table" id="${prefix}-unmodeled"><thead><tr><th>Symbol</th><th>Side</th><th class="num">Weight</th><th>Reason</th></tr></thead><tbody>
+          ${unmodeledRowsHtml(unmodeled, "Book")}${unmodeledRowsHtml(benchmarkUnmodeled, "Benchmark")}
+        </tbody></table></div>`
+      : `<div class="meta">None: every holding and benchmark name is modeled.</div>`;
+    const lowHtml = lowConfidence.length
+      ? `<div class="meta" id="${prefix}-low-confidence" style="margin-top:.4rem;">Low confidence: ${lowConfidence
+          .map((l) => `<strong>${escapeHtml(l.symbol)}</strong> (${escapeHtml(l.reason)})`)
+          .join(", ")}</div>`
+      : "";
+    return `<h3 class="risk-sub">Unmodeled holdings</h3>${unmodeledHtml}${lowHtml}`;
+  }
+
+  function disclosureListHtml(id, notes) {
+    return `<h3 class="risk-sub">Disclosures and limitations</h3>
+      <ul class="risk-disclosures" id="${id}">
+        ${notes.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}
+      </ul>`;
+  }
+
+  function activeRiskHtml(r) {
+    const version = r.model_version || {};
+    const bench = r.benchmark || {};
+    const factorRows = [...(r.factor_contributions || [])].sort(
+      (a, b) => Math.abs(b.active_exposure) - Math.abs(a.active_exposure)
+    );
+    const top = r.top_contributors || [];
+
+    const stats = `<div class="grid-3">
+      <div class="stat"><div class="label">Tracking error</div><div class="value">${escapeHtml(fmtRiskPct(r.tracking_error))}</div><div class="meta">predicted, annualized</div></div>
+      <div class="stat"><div class="label">Factor / specific</div><div class="value">${escapeHtml(fmtRiskPct(r.factor_variance_share, 0))} / ${escapeHtml(fmtRiskPct(r.specific_variance_share, 0))}</div><div class="meta">share of tracking variance</div></div>
+      <div class="stat"><div class="label">Active coverage</div><div class="value">${escapeHtml(fmtRiskPct(r.active_coverage, 0))}</div><div class="meta">of gross active weight modeled</div></div>
+    </div>`;
+
+    const benchmarkNote = `<p class="callout" id="active-benchmark">
+      <strong>${escapeHtml(bench.label || "Benchmark")}</strong>
+      (${escapeHtml(bench.constituent_count ?? "—")} names, ${escapeHtml(bench.weighting === "market_cap" ? "cap-weighted" : bench.weighting || "—")}).
+      ${escapeHtml(bench.disclosure || "")}
+    </p>`;
+
+    const modelLine = `<div class="meta" style="margin-top:.6rem;">
+      Model ${escapeHtml(version.name || "—")} for ${escapeHtml(r.effective_date || version.effective_date || "—")}
+      · ${escapeHtml(r.price_source || "—")} prices
+      · cash ${escapeHtml(fmtRiskPct(r.cash_weight))} of NAV, an underweight against the fully invested benchmark
+      · contributions ${r.reconciled ? "reconcile" : "do not reconcile"} to tracking error
+    </div>`;
+
+    const bars = `<h3 class="risk-sub">Exposure: book vs benchmark</h3>${
+      factorRows.length ? exposureBarsHtml(factorRows) : `<div class="meta">No factor exposures.</div>`
+    }`;
+
+    const topTable = `<h3 class="risk-sub">Holdings driving active risk</h3>
+      <div class="table-scroll"><table class="table risk-table" id="active-top-holdings"><thead><tr>
+        <th>Symbol</th><th class="num">Book</th><th class="num">Benchmark</th><th class="num">Active</th><th class="num">Component</th><th class="num">% of TE</th>
+      </tr></thead><tbody>
+        ${
+          top.length
+            ? top
+                .map(
+                  (h) => `<tr>
+                    <td><strong>${escapeHtml(h.symbol)}</strong>${
+                      !h.held ? `<div class="meta">not held</div>` : !h.in_benchmark ? `<div class="meta">not in benchmark</div>` : ""
+                    }</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(h.portfolio_weight))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(h.benchmark_weight))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(h.active_weight))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(h.component_risk, 2))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(h.percentage_of_tracking_error))}</td>
+                  </tr>`
+                )
+                .join("")
+            : `<tr><td colspan="6" class="meta">No holding could be modeled.</td></tr>`
+        }
+      </tbody></table></div>
+      <p class="hint">Largest contributions to tracking error first. Active weight is the book's weight minus the benchmark's; a benchmark name the book doesn't hold is an underweight. Component is the contribution to tracking error in volatility points.</p>`;
+
+    return `${stats}${benchmarkNote}${modelLine}${bars}${topTable}${coverageGapsHtml(
+      "active",
+      r.unmodeled || [],
+      r.benchmark_unmodeled || [],
+      r.low_confidence || []
+    )}${disclosureListHtml("active-disclosures", r.disclosures || [])}`;
+  }
+
+  function setUpAttribution(panel) {
+    const picker = panel.querySelector("#attribution-picker");
+    const form = panel.querySelector("#attribution-custom");
+    const choose = (period) => {
+      picker.querySelectorAll("[data-period]").forEach((btn) => {
+        const on = btn.dataset.period === period;
+        btn.classList.toggle("is-active", on);
+        btn.setAttribute("aria-pressed", String(on));
+      });
+      form.hidden = period !== "custom";
+    };
+    picker.querySelectorAll("[data-period]").forEach((btn) => {
+      btn.onclick = () => {
+        choose(btn.dataset.period);
+        if (btn.dataset.period === "custom") {
+          form.querySelector("#attr-start").focus();
+          return;
+        }
+        loadAttribution(panel, { period: btn.dataset.period });
+      };
+    });
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      const params = { start_date: form.querySelector("#attr-start").value };
+      const end = form.querySelector("#attr-end").value;
+      if (end) params.end_date = end;
+      loadAttribution(panel, params);
+    };
+    loadAttribution(panel, { period: "mtd" });
+  }
+
+  async function loadAttribution(panel, params) {
+    const body = panel.querySelector("#attribution-body");
+    const badge = panel.querySelector("#attribution-badge");
+    // A later pick supersedes an earlier one still loading.
+    const token = String(Number(panel.dataset.request || 0) + 1);
+    panel.dataset.request = token;
+    const stale = () => panel.dataset.request !== token;
+    const loading = "Loading attribution…";
+    badge.innerHTML = "";
+    body.innerHTML = `<div class="meta">${loading}</div>`;
+    let report;
+    try {
+      report = await fetchRiskRoute(`${ATTRIBUTION_ROUTE}?${new URLSearchParams(params)}`, panel, (wait) => {
+        if (!stale()) body.innerHTML = buildWaitLine(loading, wait);
+      });
+    } catch (err) {
+      if (stale()) return;
+      if (err.status === 404) {
+        body.innerHTML = empty("Import a CSV to see risk.");
+        return;
+      }
+      body.innerHTML = sectionErrorHtml(err, "attribution-retry");
+      body.querySelector("#attribution-retry").onclick = () => loadAttribution(panel, params);
+      return;
+    }
+    if (stale()) return;
+    if (report.illustrative) badge.innerHTML = ILLUSTRATIVE_BADGE;
+    // Start the custom dates from the period on screen.
+    const start = panel.querySelector("#attr-start");
+    const end = panel.querySelector("#attr-end");
+    if (!start.value) start.value = report.period?.first_day || "";
+    if (!end.value) end.value = report.period?.last_day || "";
+    body.innerHTML = attributionHtml(report);
+  }
+
+  // The API's held-weights disclosure opens with this; it is shown beside the
+  // snapshots it describes rather than in the list at the bottom.
+  const WEIGHTS_DISCLOSURE_PREFIX = "Weights:";
+
+  function attributionHtml(r) {
+    const version = r.model_version || {};
+    const period = r.period || {};
+    const legs = { book: r.book || {}, benchmark: r.benchmark_attribution || {}, active: r.active || {} };
+    const byCode = (leg) => Object.fromEntries((legs[leg].factors || []).map((f) => [f.factor_code, f]));
+    const bench = byCode("benchmark");
+    const active = byCode("active");
+    const factors = [...(legs.book.factors || [])].sort(
+      (a, b) => Math.abs(b.contribution) - Math.abs(a.contribution)
+    );
+    const notes = r.disclosures || [];
+    const weightsNote = notes.find((d) => d.startsWith(WEIGHTS_DISCLOSURE_PREFIX));
+    const otherNotes = notes.filter((d) => d !== weightsNote);
+
+    const label = `<p class="callout" id="attribution-label">${escapeHtml(r.label || "Realized attribution, not predicted risk")}</p>`;
+
+    const periodLine = `<div class="meta">
+      ${escapeHtml((period.kind || "").toUpperCase())}: ${escapeHtml(period.first_day || "—")} to ${escapeHtml(period.last_day || "—")}
+      · ${escapeHtml(period.trading_days ?? "—")} trading days
+      · model window ${escapeHtml(period.window_first_date || "—")} to ${escapeHtml(period.window_last_date || "—")}
+      · model ${escapeHtml(version.name || "—")} · ${escapeHtml(r.price_source || "—")} prices
+      · daily returns ${escapeHtml(r.linking === "carino" ? "Carino-linked" : r.linking || "linked")}
+    </div>`;
+
+    const stats = `<div class="grid-3" style="margin-top:.6rem;">
+      <div class="stat"><div class="label">Book</div><div class="value">${escapeHtml(fmtRet(legs.book.realized))}</div><div class="meta">realized over the period</div></div>
+      <div class="stat"><div class="label">Benchmark</div><div class="value">${escapeHtml(fmtRet(legs.benchmark.realized))}</div><div class="meta">${escapeHtml(r.benchmark?.label || "benchmark")}</div></div>
+      <div class="stat"><div class="label">Active</div><div class="value">${escapeHtml(fmtRet(legs.active.realized))}</div><div class="meta">book minus benchmark</div></div>
+    </div>`;
+
+    const cell = (f) => `<td class="num">${escapeHtml(fmtNum(f?.exposure))}</td><td class="num">${escapeHtml(fmtRet(f?.contribution))}</td>`;
+    const totals = (cls, name, key) => `<tr class="${cls}"><td>${escapeHtml(name)}</td>
+      ${["book", "benchmark", "active"].map((leg) => `<td></td><td class="num">${escapeHtml(fmtRet(legs[leg][key]))}</td>`).join("")}</tr>`;
+    const table = `<h3 class="risk-sub">By factor</h3>
+      <div class="table-scroll"><table class="table risk-table attr-table" id="attribution-table"><thead>
+        <tr><th rowspan="2">Factor</th><th colspan="2" class="attr-group">Book</th><th colspan="2" class="attr-group">Benchmark</th><th colspan="2" class="attr-group">Active</th></tr>
+        <tr>${'<th class="num">Exposure</th><th class="num">Contribution</th>'.repeat(3)}</tr>
+      </thead><tbody>
+        ${factors
+          .map(
+            (f) => `<tr><td>${escapeHtml(f.factor_name || f.factor_code)}</td>${cell(f)}${cell(bench[f.factor_code])}${cell(active[f.factor_code])}</tr>`
+          )
+          .join("")}
+        ${totals("risk-subtotal", "All factors", "factor_total")}
+        ${totals("", "Specific (stock-specific)", "specific")}
+        ${totals("risk-subtotal", "Explained", "explained")}
+        ${totals("", "Residual (unexplained)", "residual")}
+        ${totals("risk-total", "Realized", "realized")}
+      </tbody></table></div>
+      <p class="hint">Contributions are returns as a share of NAV over the period; exposures are averaged over its days. Factors + specific + residual = realized, for each column.</p>`;
+
+    const chart = `<h3 class="risk-sub">Over the period (book, cumulative)</h3>${attributionChartHtml(
+      cumulativeAttribution(r.daily || [], "book"),
+      period
+    )}`;
+
+    const snapshots = r.snapshots || [];
+    const weights = `<h3 class="risk-sub">Weights used</h3>
+      ${
+        snapshots.length
+          ? `<div class="table-scroll"><table class="table" id="attribution-snapshots"><thead><tr><th>Snapshot</th><th>Held</th><th class="num">Days</th><th class="num">Coverage</th></tr></thead><tbody>
+              ${snapshots
+                .map(
+                  (s) => `<tr>
+                    <td><strong>${escapeHtml(s.as_of)}</strong>${s.current ? `<div class="meta">current book</div>` : ""}</td>
+                    <td>${escapeHtml(s.first_day)} to ${escapeHtml(s.last_day)}${
+                      s.days_before_as_of ? `<div class="meta">${escapeHtml(s.days_before_as_of)} days before this snapshot existed</div>` : ""
+                    }</td>
+                    <td class="num">${escapeHtml(s.days)}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(s.coverage, 0))}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody></table></div>`
+          : `<div class="meta">No snapshot covered the period.</div>`
+      }
+      ${weightsNote ? `<p class="hint" id="attribution-weights-note">${escapeHtml(weightsNote)}</p>` : ""}`;
+
+    return `${label}${periodLine}${stats}${table}${chart}${weights}${coverageGapsHtml(
+      "attribution",
+      r.unmodeled || [],
+      r.benchmark_unmodeled || [],
+      r.low_confidence || []
+    )}${disclosureListHtml("attribution-disclosures", otherNotes)}`;
+  }
+
+  // Cumulative realized, explained and residual after each day, each prefix
+  // Carino-linked as the API links the whole period, so explained + residual
+  // equals realized at every point and the last point matches the table.
+  function cumulativeAttribution(daily, leg) {
+    const points = [{ realized: 0, explained: 0, residual: 0 }];
+    let logSum = 0;
+    let explained = 0;
+    let residual = 0;
+    for (const day of daily) {
+      const d = day[leg] || {};
+      const r = Number(d.realized) || 0;
+      const k = r === 0 ? 1 : Math.log1p(r) / r;
+      logSum += Math.log1p(r);
+      explained += k * (Number(d.explained) || 0);
+      residual += k * (Number(d.residual) || 0);
+      const total = Math.expm1(logSum);
+      const bigK = total === 0 ? 1 : Math.log1p(total) / total;
+      points.push({ date: day.date, realized: total, explained: explained / bigK, residual: residual / bigK });
+    }
+    return points;
+  }
+
+  const ATTRIBUTION_SERIES = [
+    ["realized", "Realized"],
+    ["explained", "Explained (factors + specific)"],
+    ["residual", "Residual"],
+  ];
+
+  function attributionChartHtml(points, period) {
+    if (points.length < 2) return `<div class="meta">No trading days in the period.</div>`;
+    const width = 600;
+    const height = 160;
+    const pad = 6;
+    const values = points.flatMap((p) => [p.realized, p.explained, p.residual]);
+    let lo = Math.min(0, ...values);
+    let hi = Math.max(0, ...values);
+    if (hi - lo < 1e-6) {
+      hi += 0.0005;
+      lo -= 0.0005;
+    }
+    const x = (i) => (i / (points.length - 1)) * width;
+    const y = (v) => pad + ((hi - v) / (hi - lo)) * (height - 2 * pad);
+    const last = points[points.length - 1];
+    const lines = ATTRIBUTION_SERIES.map(
+      ([key]) =>
+        `<polyline class="attr-line attr-${key}" points="${points
+          .map((p, i) => `${x(i).toFixed(1)},${y(p[key]).toFixed(1)}`)
+          .join(" ")}" />`
+    ).join("");
+    const summary = ATTRIBUTION_SERIES.map(([key, name]) => `${name} ${fmtRet(last[key])}`).join(", ");
+    return `<ul class="attr-legend">
+        ${ATTRIBUTION_SERIES.map(
+          ([key, name]) => `<li><i class="attr-key attr-${key}"></i>${escapeHtml(name)} <strong>${escapeHtml(fmtRet(last[key]))}</strong></li>`
+        ).join("")}
+      </ul>
+      <div class="attr-chart-wrap">
+        <svg class="attr-chart" id="attribution-chart" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img"
+          aria-label="${escapeHtml(`Cumulative book return over the period: ${summary}`)}">
+          <line class="attr-zero" x1="0" x2="${width}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" />
+          ${lines}
+        </svg>
+        <span class="attr-axis attr-axis-top">${escapeHtml(fmtRiskPct(hi, 1))}</span>
+        <span class="attr-axis attr-axis-bottom">${escapeHtml(fmtRiskPct(lo, 1))}</span>
+      </div>
+      <div class="attr-dates meta"><span>${escapeHtml(period.first_day || "")}</span><span>${escapeHtml(period.last_day || "")}</span></div>`;
   }
 
   async function renderResearch() {

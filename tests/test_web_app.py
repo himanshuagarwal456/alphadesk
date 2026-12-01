@@ -145,6 +145,126 @@ def test_risk_panel_disclosures_come_from_the_route(
     assert ILLUSTRATIVE_DISCLOSURE.startswith("Illustrative: synthetic prices.")
 
 
+@pytest.mark.server
+def test_portfolio_view_loads_active_risk_and_attribution_sections(client: TestClient) -> None:
+    """Task 24: below the Risk panel, an active-risk section and a realized
+    attribution section, each loading its own route on its own."""
+    js = client.get("/app/app.js").text
+
+    portfolio = js[js.index("async function renderPortfolio()") :]
+    portfolio = portfolio[: portfolio.index("async function renderResearch()")]
+    risk = portfolio.index('id="risk-panel"')
+    active = portfolio.index('id="active-risk-panel"')
+    attribution = portfolio.index('id="attribution-panel"')
+    assert risk < active < attribution < portfolio.index("Import CSV")
+    assert "Active risk vs US large-cap proxy (50 stocks)" in portfolio
+    assert "Attribution (realized)" in portfolio
+
+    # The served script calls both routes, each started without awaiting it.
+    assert '"/v1/portfolios/current/active-risk"' in js
+    assert '"/v1/portfolios/current/factor-attribution"' in js
+    assert "fetchRiskRoute(ACTIVE_RISK_ROUTE" in js
+    assert "fetchRiskRoute(`${ATTRIBUTION_ROUTE}?${new URLSearchParams(params)}`" in js
+    assert '\n    loadActiveRisk(root.querySelector("#active-risk-panel"));' in portfolio
+    assert '\n    setUpAttribution(root.querySelector("#attribution-panel"));' in portfolio
+    assert "await loadActiveRisk" not in js and "await setUpAttribution" not in js
+    assert "await loadAttribution" not in js
+
+    # A model another request is still building (503 + Retry-After) is waited out.
+    assert 'error.retryAfter = res.headers.get("Retry-After");' in js
+    assert "err.status !== 503" in js
+
+    # Each section: a loading line, no book, the API's own error message.
+    for text in (
+        "Loading active risk…",
+        "Loading attribution…",
+        'body.innerHTML = empty("Import a CSV to see risk.");',
+        "escapeHtml(err.message)",
+        'sectionErrorHtml(err, "active-risk-retry")',
+        'sectionErrorHtml(err, "attribution-retry")',
+    ):
+        assert text in js, text
+    assert js.count('body.innerHTML = empty("Import a CSV to see risk.");') >= 3
+
+    # Active risk: tracking error, factor/specific split, paired exposure bars
+    # with the active value, top holdings and the benchmark's own disclosure.
+    for text in (
+        "Tracking error",
+        "share of tracking variance",
+        "r.factor_variance_share",
+        "r.specific_variance_share",
+        'id="active-exposure-bars"',
+        'barSpan("xbar-book", c.book_exposure, max)',
+        'barSpan("xbar-bench", c.benchmark_exposure, max)',
+        "fmtSigned(c.active_exposure)",
+        'id="active-top-holdings"',
+        "r.top_contributors",
+        "bench.disclosure",
+        'id="active-benchmark"',
+    ):
+        assert text in js, text
+
+    # Attribution: the period picker, the book/benchmark/active table, the
+    # over-time chart drawn inline, the label and the weights disclosure.
+    for text in (
+        'data-period="mtd"',
+        'data-period="qtd"',
+        'data-period="ytd"',
+        'data-period="custom"',
+        'type="date" id="attr-start"',
+        'type="date" id="attr-end"',
+        "start_date",
+        "end_date",
+        'id="attribution-table"',
+        '<th colspan="2" class="attr-group">Book</th>',
+        '<th colspan="2" class="attr-group">Benchmark</th>',
+        '<th colspan="2" class="attr-group">Active</th>',
+        "Exposure</th>",
+        "Contribution</th>",
+        '"Specific (stock-specific)", "specific"',
+        '"Explained", "explained"',
+        '"Residual (unexplained)", "residual"',
+        '"Realized", "realized"',
+        "r.benchmark_attribution",
+        'cumulativeAttribution(r.daily || [], "book")',
+        '<svg class="attr-chart" id="attribution-chart"',
+        "r.label",
+        'id="attribution-label"',
+        'id="attribution-weights-note"',
+        'id="attribution-snapshots"',
+        "r.disclosures",
+    ):
+        assert text in js, text
+    # No chart library: plain bars and an inline SVG.
+    page = client.get("/app/").text
+    assert page.count("<script") == 1
+
+    css = client.get("/app/styles.css").text
+    for selector in (".xbar-track", ".xbar-book", ".xbar-bench", ".attr-chart", ".attr-custom[hidden]"):
+        assert selector in css, selector
+
+
+def test_attribution_section_texts_match_the_routes() -> None:
+    """The web sections lean on the routes' own texts: the benchmark label is
+    the heading, its disclosure says it is not SPY, and the held-weights
+    disclosure the section lifts out opens with the prefix it looks for."""
+    from tradingagents.factor_intelligence.active_risk import (
+        US_LARGE_CAP_PROXY_DISCLOSURE,
+        US_LARGE_CAP_PROXY_LABEL,
+    )
+    from tradingagents.factor_intelligence.attribution import (
+        ATTRIBUTION_LABEL,
+        HELD_WEIGHTS_DISCLOSURE,
+    )
+
+    js = (Path(__file__).parents[1] / "tradingagents/web/static/app.js").read_text()
+    assert f"Active risk vs {US_LARGE_CAP_PROXY_LABEL}" in js
+    assert "not SPY" in US_LARGE_CAP_PROXY_DISCLOSURE
+    assert "not predicted" in ATTRIBUTION_LABEL
+    prefix = re.search(r'const WEIGHTS_DISCLOSURE_PREFIX = "([^"]+)";', js).group(1)
+    assert HELD_WEIGHTS_DISCLOSURE.startswith(prefix)
+
+
 def _css_rules(css: str, selector: str) -> list[str]:
     """Bodies of every rule whose selector is exactly ``selector``."""
     pattern = r"(?:^|[}\s])" + re.escape(selector) + r"\s*\{([^}]*)\}"
