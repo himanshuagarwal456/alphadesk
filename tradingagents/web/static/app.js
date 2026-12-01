@@ -48,7 +48,9 @@
       } catch (_) {
         /* ignore */
       }
-      throw new Error(`${res.status}: ${detail}`);
+      const error = new Error(`${res.status}: ${detail}`);
+      error.status = res.status;
+      throw error;
     }
     if (res.status === 204) return null;
     const text = await res.text();
@@ -370,6 +372,13 @@
         <div id="portfolio-summary" class="grid-3"></div>
         <div id="portfolio-table" style="margin-top:1rem;"></div>
       </div>
+      <div class="panel" id="risk-panel">
+        <div class="risk-head">
+          <h2 style="margin:0;font-family:var(--font-display);font-size:1.25rem;">Risk</h2>
+          <span id="risk-badge"></span>
+        </div>
+        <div id="risk-body" style="margin-top:.75rem;"></div>
+      </div>
       <div class="panel">
         <h2 style="margin:0 0 .75rem;font-family:var(--font-display);font-size:1.25rem;">Import CSV</h2>
         <div class="form-row field">
@@ -385,6 +394,9 @@
 
     const summaryEl = root.querySelector("#portfolio-summary");
     const tableEl = root.querySelector("#portfolio-table");
+    // Started, not awaited: estimating a risk model can take a while, and the
+    // rest of the view should not wait for it.
+    loadPortfolioRisk(root.querySelector("#risk-panel"));
     try {
       const summary = await api("/v1/portfolios/current/summary");
       summaryEl.innerHTML = `
@@ -444,6 +456,163 @@
         setStatus(err.message, "error");
       }
     };
+  }
+
+  const RISK_ROUTE = "/v1/portfolios/current/factor-risk";
+
+  async function loadPortfolioRisk(panel) {
+    const body = panel.querySelector("#risk-body");
+    const badge = panel.querySelector("#risk-badge");
+    badge.innerHTML = "";
+    body.innerHTML = `<div class="meta">Estimating risk… The first request for a date builds its risk model, which can take a little while.</div>`;
+    let report;
+    try {
+      report = await api(RISK_ROUTE);
+    } catch (err) {
+      if (err.status === 404) {
+        body.innerHTML = empty("Import a CSV to see risk.");
+        return;
+      }
+      body.innerHTML = `<div class="risk-error">${escapeHtml(err.message)}</div>
+        <div class="actions"><button type="button" class="btn" id="risk-retry">Retry</button></div>`;
+      body.querySelector("#risk-retry").onclick = () => loadPortfolioRisk(panel);
+      return;
+    }
+    if (report.illustrative) {
+      badge.innerHTML = `<span class="badge badge-warn">Illustrative: synthetic prices</span>`;
+    }
+    body.innerHTML = riskReportHtml(report);
+  }
+
+  function fmtRiskPct(value, digits = 1) {
+    if (value == null || Number.isNaN(Number(value))) return "—";
+    return `${(Number(value) * 100).toFixed(digits)}%`;
+  }
+
+  function fmtNum(value, digits = 2) {
+    if (value == null || Number.isNaN(Number(value))) return "—";
+    return Number(value).toFixed(digits);
+  }
+
+  function riskReportHtml(r) {
+    const version = r.model_version || {};
+    const factorRows = [...(r.factor_contributions || [])].sort(
+      (a, b) => Math.abs(b.component_risk) - Math.abs(a.component_risk)
+    );
+    const holdingRows = [...(r.holding_contributions || [])].sort(
+      (a, b) => Math.abs(b.component_risk) - Math.abs(a.component_risk)
+    );
+    const specific = r.specific_contribution || {};
+    const factorTotal = factorRows.reduce((sum, c) => sum + Number(c.component_risk || 0), 0);
+    const holdingTotal = holdingRows.reduce((sum, c) => sum + Number(c.component_risk || 0), 0);
+    const unmodeled = r.unmodeled || [];
+    const lowConfidence = r.low_confidence || [];
+
+    const stats = `<div class="grid-3">
+      <div class="stat"><div class="label">Total modeled volatility</div><div class="value">${escapeHtml(fmtRiskPct(r.total_volatility))}</div><div class="meta">annualized</div></div>
+      <div class="stat"><div class="label">Factor / specific</div><div class="value">${escapeHtml(fmtRiskPct(r.factor_variance_share, 0))} / ${escapeHtml(fmtRiskPct(r.specific_variance_share, 0))}</div><div class="meta">share of variance</div></div>
+      <div class="stat"><div class="label">Coverage</div><div class="value">${escapeHtml(fmtRiskPct(r.coverage, 0))}</div><div class="meta">of gross holdings weight modeled</div></div>
+    </div>`;
+
+    const modelLine = `<div class="meta" style="margin-top:.6rem;">
+      Model ${escapeHtml(version.name || "—")} for ${escapeHtml(r.effective_date || version.effective_date || "—")}
+      · ${escapeHtml(r.price_source || "—")} prices
+      · cash ${escapeHtml(fmtRiskPct(r.cash_weight))} of NAV, carrying no risk
+      · contributions ${r.reconciled ? "reconcile" : "do not reconcile"} to the total
+      (residual ${escapeHtml(Number(r.reconciliation_residual ?? NaN).toExponential(1))}, tolerance ${escapeHtml(r.reconciliation_tolerance == null ? "—" : Number(r.reconciliation_tolerance).toExponential(0))})
+    </div>`;
+
+    const factorTable = `<h3 class="risk-sub">By factor</h3>
+      <table class="table risk-table" id="risk-factors"><thead><tr>
+        <th>Factor</th><th class="num">Exposure</th><th class="num">Marginal</th><th class="num">Component</th><th class="num">% of risk</th>
+      </tr></thead><tbody>
+        ${factorRows
+          .map(
+            (c) => `<tr>
+              <td>${escapeHtml(c.factor_name || c.factor_code)}</td>
+              <td class="num">${escapeHtml(fmtNum(c.exposure))}</td>
+              <td class="num">${escapeHtml(fmtNum(c.marginal_risk, 3))}</td>
+              <td class="num">${escapeHtml(fmtRiskPct(c.component_risk, 2))}</td>
+              <td class="num">${escapeHtml(fmtRiskPct(c.percentage_of_total_risk))}</td>
+            </tr>`
+          )
+          .join("")}
+        <tr class="risk-subtotal"><td>All factors</td><td></td><td></td>
+          <td class="num">${escapeHtml(fmtRiskPct(factorTotal, 2))}</td>
+          <td class="num">${escapeHtml(fmtRiskPct(r.factor_variance_share))}</td></tr>
+        <tr><td>Specific (stock-specific)</td><td class="num">—</td><td class="num">—</td>
+          <td class="num">${escapeHtml(fmtRiskPct(specific.component_risk, 2))}</td>
+          <td class="num">${escapeHtml(fmtRiskPct(specific.percentage_of_total_risk))}</td></tr>
+        <tr class="risk-total"><td>Total</td><td></td><td></td>
+          <td class="num">${escapeHtml(fmtRiskPct(r.total_volatility, 2))}</td><td class="num">100.0%</td></tr>
+      </tbody></table>`;
+
+    const holdingTable = `<h3 class="risk-sub">By holding</h3>
+      <table class="table risk-table" id="risk-holdings"><thead><tr>
+        <th>Symbol</th><th class="num">Weight</th><th class="num">Marginal</th><th class="num">Component</th><th class="num">% of risk</th><th class="num">Specific vol</th>
+      </tr></thead><tbody>
+        ${
+          holdingRows.length
+            ? holdingRows
+                .map(
+                  (c) => `<tr>
+                    <td><strong>${escapeHtml(c.symbol)}</strong></td>
+                    <td class="num">${escapeHtml(fmtRiskPct(c.portfolio_weight))}</td>
+                    <td class="num">${escapeHtml(fmtNum(c.marginal_risk, 3))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(c.component_risk, 2))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(c.percentage_of_total_risk))}</td>
+                    <td class="num">${escapeHtml(fmtRiskPct(c.specific_volatility))}</td>
+                  </tr>`
+                )
+                .join("")
+            : `<tr><td colspan="6" class="meta">No holding could be modeled.</td></tr>`
+        }
+        <tr class="risk-total"><td>Total</td><td></td><td></td>
+          <td class="num">${escapeHtml(fmtRiskPct(holdingTotal, 2))}</td><td class="num">100.0%</td><td></td></tr>
+      </tbody></table>
+      <p class="hint">Weights are market value over NAV including cash; shorts are negative. Marginal is the change in total volatility per unit of weight (or exposure); component is its contribution in volatility points. Closed (zero-quantity) positions are not part of the book's risk.</p>`;
+
+    const unmodeledHtml = `<h3 class="risk-sub">Unmodeled holdings</h3>
+      ${
+        unmodeled.length
+          ? `<table class="table" id="risk-unmodeled"><thead><tr><th>Symbol</th><th class="num">Weight</th><th>Reason</th></tr></thead><tbody>
+              ${unmodeled
+                .map(
+                  (u) => `<tr>
+                    <td><strong>${escapeHtml(u.symbol)}</strong></td>
+                    <td class="num">${escapeHtml(u.weight == null ? "unknown" : fmtRiskPct(u.weight))}</td>
+                    <td>${escapeHtml(u.reason)}${u.detail ? `<div class="meta">${escapeHtml(u.detail)}</div>` : ""}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody></table>
+            <p class="hint">These holdings are outside the risk numbers above; coverage counts their weight as unmodeled.</p>`
+          : `<div class="meta">None: every open holding is modeled.</div>`
+      }`;
+
+    const lowConfidenceHtml = `<h3 class="risk-sub">Low-confidence holdings</h3>
+      ${
+        lowConfidence.length
+          ? `<table class="table" id="risk-low-confidence"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>
+              ${lowConfidence
+                .map(
+                  (l) => `<tr>
+                    <td><strong>${escapeHtml(l.symbol)}</strong></td>
+                    <td>${escapeHtml(l.reason)}${l.detail ? `<div class="meta">${escapeHtml(l.detail)}</div>` : ""}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody></table>
+            <p class="hint">These holdings are modeled and included above, but their numbers rest on weaker inputs.</p>`
+          : `<div class="meta">None.</div>`
+      }`;
+
+    const disclosures = `<h3 class="risk-sub">Disclosures and limitations</h3>
+      <ul class="risk-disclosures" id="risk-disclosures">
+        ${(r.disclosures || []).map((d) => `<li>${escapeHtml(d)}</li>`).join("")}
+      </ul>`;
+
+    return `${stats}${modelLine}${factorTable}${holdingTable}${unmodeledHtml}${lowConfidenceHtml}${disclosures}`;
   }
 
   async function renderResearch() {

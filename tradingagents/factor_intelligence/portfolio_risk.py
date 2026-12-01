@@ -108,10 +108,12 @@ RETURNS_BASED_EXPOSURES_DISCLOSURE = (
     "weighted with the covariance half-life), and the rest of their moves is "
     "their specific risk. These holdings are listed as low-confidence."
 )
+# Said of an auto request served a fixture version. The version does not
+# record why it was built on fixture prices (a failed live fetch under auto, or
+# an explicit fixture request), so this does not claim either.
 AUTO_FALLBACK_DISCLOSURE = (
-    "Live prices could not be loaded when this date's risk model was built, so "
-    "it uses fixture prices. Request price_source=live to estimate it on live "
-    "prices."
+    "This date's risk model was estimated on fixture prices, not live market "
+    "prices. Request price_source=live to estimate it on live prices."
 )
 
 NO_PRICES = "no prices"

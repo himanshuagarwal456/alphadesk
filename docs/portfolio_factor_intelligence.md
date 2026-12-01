@@ -1042,6 +1042,51 @@ Deliverable:
 
 A user can see total modeled volatility, common-factor risk, specific risk, and contributions by factor and holding.
 
+**Status: built.** `GET /v1/portfolios/current/factor-risk` returns the
+decomposition, and the web Portfolio view shows it in a Risk panel below the
+book (code: `tradingagents/factor_intelligence/`: `prices.py`, `universe.py`,
+`factor_returns.py`, `covariance.py`, `specific_risk.py`, `risk_model.py`,
+`risk_decomposition.py`, `portfolio_risk.py`). Calls made where this spec was
+open or was bent:
+
+- **Prices.** Live yfinance (the cached `load_ohlcv` downloader) in the app;
+  seeded synthetic fixture prices in tests and for the offline demo
+  (`ALPHADESK_FACTOR_PRICE_SOURCE` = `auto`, `live` or `fixture`). Tests never
+  touch the network.
+- **Fixed fundamentals.** Exposures use today's fundamentals held fixed over
+  the estimation window. This bends §9's no-future-information rule and is
+  disclosed in the API and the UI.
+- **Universe.** A fixed 50-name list of liquid US large caps, 5 in each of the
+  10 estimated sectors, with fixture fundamentals for every name. Holdings
+  outside it are standardized with the universe's statistics.
+- **Fallback.** Under `auto`, if fewer than 45 of the 50 names load live, the
+  whole model runs on fixture prices (never a mix) and is labeled
+  "Illustrative: synthetic prices". A single holding whose live fetch fails is
+  listed unmodeled, never given synthetic prices.
+- **On demand, not §22.** Risk is estimated when requested and cached as an
+  insert-only model version per date and price source (BUILDING → VALIDATING
+  → ACTIVE or FAILED; a failed §23 check blocks activation), instead of the
+  §22 scheduled pipeline.
+- **UI.** The risk view is on the Portfolio view and loads on its own; the
+  Settings "Load factor exposures" button (Batch 1) is unchanged.
+- **Defaults** (recorded on the version): 504 trading days of history,
+  covariance half-life 90 days, specific-risk half-life 180 days, covariance
+  shrinkage 0.1 toward its diagonal, 60-observation minimum for specific risk,
+  returns clipped at 5 MADs, 40-name minimum per regression day, sqrt(market
+  cap) regression weights, annualization ×252, reconciliation tolerance 1e-6.
+- **Weights and coverage.** Weights are market value over NAV including cash
+  (cash carries no risk; shorts are negative). Coverage is by gross weight.
+- **ETFs and unclassified holdings** have no sector factor: they are modeled
+  through market and style exposures estimated from their own returns, and
+  flagged low-confidence.
+
+Known limits: on fixture prices some style factors are separated poorly
+(estimated vs planted factor returns correlate 0.32 for LIQUIDITY, 0.44 for
+SIZE, 0.52 for LOW_VOLATILITY), so the illustrative label says the split among
+style factors is not reliable. On live prices, total volatilities for
+universe names have run 30–50% high, traced to the covariance shrinkage; the
+headline volatility inherits this.
+
 ### Batch 3 — Benchmark and Attribution
 
 Implement:

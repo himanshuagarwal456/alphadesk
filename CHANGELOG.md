@@ -14,6 +14,18 @@ remains `tradingagents` for backward compatibility.
 
 ### Added
 
+- **Factor risk model (Factor Intelligence Batch 2).** Daily WLS factor
+  returns, EWMA factor covariance and specific risk with §23 validation, stored
+  as insert-only model versions estimated on demand per date.
+  `GET /v1/portfolios/current/factor-risk` decomposes the current book into
+  total modeled volatility, common-factor vs specific risk, coverage, and
+  marginal/component/% contributions by factor and by holding, reconciling to
+  the total within 1e-6. The web Portfolio view has a Risk panel that loads
+  this on its own and lists unmodeled and low-confidence holdings and the
+  §30 disclosures. Prices are live yfinance with an all-or-nothing fallback to
+  fixture prices labeled "Illustrative: synthetic prices"
+  (`ALPHADESK_FACTOR_PRICE_SOURCE=fixture` for an offline demo). See
+  `docs/portfolio_factor_intelligence.md` §31.
 - **Thesis review workflow (alpha PR 5).** A thesis can be created from any
   saved run (structured decision preferred, legacy markdown supported), and
   changes now flow through proposed revisions with accept / edit / reject and
