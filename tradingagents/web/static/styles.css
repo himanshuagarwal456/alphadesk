@@ -41,7 +41,7 @@ body::before {
 
 .shell {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 260px minmax(0, 1fr);
   min-height: 100vh;
   position: relative;
 }
@@ -146,6 +146,7 @@ textarea { min-height: 7rem; resize: vertical; }
 
 .main {
   padding: 1.5rem 1.75rem 2.5rem;
+  min-width: 0;
 }
 
 .top {
@@ -228,7 +229,7 @@ textarea { min-height: 7rem; resize: vertical; }
   padding: 1.1rem 1.2rem;
 }
 
-.stack { display: grid; gap: 1rem; }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 
 .grid-2 {
   display: grid;
@@ -298,6 +299,12 @@ textarea { min-height: 7rem; resize: vertical; }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
 }
 
 .table {
@@ -502,7 +509,7 @@ body.drawer-open { overflow: hidden; }
 }
 
 @media (max-width: 920px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: minmax(0, 1fr); }
   .rail {
     border-right: 0;
     border-bottom: 1px solid var(--line);

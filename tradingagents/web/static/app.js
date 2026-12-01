@@ -413,7 +413,7 @@
       if (!positions.length) {
         tableEl.innerHTML = empty("Book is empty.");
       } else {
-        tableEl.innerHTML = `<table class="table"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg cost</th><th>Price</th></tr></thead><tbody>
+        tableEl.innerHTML = `<div class="table-scroll"><table class="table"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg cost</th><th>Price</th></tr></thead><tbody>
           ${positions
             .map(
               (p) => `<tr>
@@ -424,7 +424,7 @@
               </tr>`
             )
             .join("")}
-        </tbody></table>`;
+        </tbody></table></div>`;
       }
     } catch (_) {
       tableEl.innerHTML = empty("Import a CSV to create the current book.");
@@ -523,7 +523,7 @@
     </div>`;
 
     const factorTable = `<h3 class="risk-sub">By factor</h3>
-      <table class="table risk-table" id="risk-factors"><thead><tr>
+      <div class="table-scroll"><table class="table risk-table" id="risk-factors"><thead><tr>
         <th>Factor</th><th class="num">Exposure</th><th class="num">Marginal</th><th class="num">Component</th><th class="num">% of risk</th>
       </tr></thead><tbody>
         ${factorRows
@@ -545,10 +545,10 @@
           <td class="num">${escapeHtml(fmtRiskPct(specific.percentage_of_total_risk))}</td></tr>
         <tr class="risk-total"><td>Total</td><td></td><td></td>
           <td class="num">${escapeHtml(fmtRiskPct(r.total_volatility, 2))}</td><td class="num">100.0%</td></tr>
-      </tbody></table>`;
+      </tbody></table></div>`;
 
     const holdingTable = `<h3 class="risk-sub">By holding</h3>
-      <table class="table risk-table" id="risk-holdings"><thead><tr>
+      <div class="table-scroll"><table class="table risk-table" id="risk-holdings"><thead><tr>
         <th>Symbol</th><th class="num">Weight</th><th class="num">Marginal</th><th class="num">Component</th><th class="num">% of risk</th><th class="num">Specific vol</th>
       </tr></thead><tbody>
         ${
@@ -569,13 +569,13 @@
         }
         <tr class="risk-total"><td>Total</td><td></td><td></td>
           <td class="num">${escapeHtml(fmtRiskPct(holdingTotal, 2))}</td><td class="num">100.0%</td><td></td></tr>
-      </tbody></table>
+      </tbody></table></div>
       <p class="hint">Weights are market value over NAV including cash; shorts are negative. Marginal is the change in total volatility per unit of weight (or exposure); component is its contribution in volatility points. Closed (zero-quantity) positions are not part of the book's risk.</p>`;
 
     const unmodeledHtml = `<h3 class="risk-sub">Unmodeled holdings</h3>
       ${
         unmodeled.length
-          ? `<table class="table" id="risk-unmodeled"><thead><tr><th>Symbol</th><th class="num">Weight</th><th>Reason</th></tr></thead><tbody>
+          ? `<div class="table-scroll"><table class="table" id="risk-unmodeled"><thead><tr><th>Symbol</th><th class="num">Weight</th><th>Reason</th></tr></thead><tbody>
               ${unmodeled
                 .map(
                   (u) => `<tr>
@@ -585,7 +585,7 @@
                   </tr>`
                 )
                 .join("")}
-            </tbody></table>
+            </tbody></table></div>
             <p class="hint">These holdings are outside the risk numbers above; coverage counts their weight as unmodeled.</p>`
           : `<div class="meta">None: every open holding is modeled.</div>`
       }`;
@@ -593,7 +593,7 @@
     const lowConfidenceHtml = `<h3 class="risk-sub">Low-confidence holdings</h3>
       ${
         lowConfidence.length
-          ? `<table class="table" id="risk-low-confidence"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>
+          ? `<div class="table-scroll"><table class="table" id="risk-low-confidence"><thead><tr><th>Symbol</th><th>Reason</th></tr></thead><tbody>
               ${lowConfidence
                 .map(
                   (l) => `<tr>
@@ -602,7 +602,7 @@
                   </tr>`
                 )
                 .join("")}
-            </tbody></table>
+            </tbody></table></div>
             <p class="hint">These holdings are modeled and included above, but their numbers rest on weaker inputs.</p>`
           : `<div class="meta">None.</div>`
       }`;

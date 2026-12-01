@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -142,3 +143,48 @@ def test_risk_panel_disclosures_come_from_the_route(
     for note in (*LIMITATIONS_DISCLOSURES, FIXED_EXPOSURES_DISCLOSURE, ILLUSTRATIVE_DISCLOSURE):
         assert note in report["disclosures"]
     assert ILLUSTRATIVE_DISCLOSURE.startswith("Illustrative: synthetic prices.")
+
+
+def _css_rules(css: str, selector: str) -> list[str]:
+    """Bodies of every rule whose selector is exactly ``selector``."""
+    pattern = r"(?:^|[}\s])" + re.escape(selector) + r"\s*\{([^}]*)\}"
+    return re.findall(pattern, css)
+
+
+@pytest.mark.server
+def test_web_app_fits_the_screen_at_every_width(client: TestClient) -> None:
+    """Task 18: the page never grows wider than the window. The main column
+    can shrink below its content, mono text wraps, and every table scrolls
+    sideways inside its own panel instead of widening the page."""
+    css = client.get("/app/styles.css").text
+
+    shell_columns = [
+        m.group(1).strip()
+        for body in _css_rules(css, ".shell")
+        for m in re.finditer(r"grid-template-columns:\s*([^;]+);", body)
+    ]
+    # Desktop two-column grid and the stacked one under 920px. A bare `1fr` is
+    # minmax(auto, 1fr), which lets the column grow to its widest content.
+    assert shell_columns == ["260px minmax(0, 1fr)", "minmax(0, 1fr)"], shell_columns
+
+    (main,) = _css_rules(css, ".main")
+    assert re.search(r"min-width:\s*0\s*;", main)
+
+    # The views' own grid wrapper (Portfolio, Settings) gets the same column,
+    # or its implicit `auto` track widens to the widest table.
+    (stack,) = _css_rules(css, ".stack")
+    assert re.search(r"grid-template-columns:\s*minmax\(0,\s*1fr\)\s*;", stack)
+
+    (mono,) = _css_rules(css, ".mono")
+    assert re.search(r"overflow-wrap:\s*anywhere\s*;", mono)
+
+    (table_scroll,) = _css_rules(css, ".table-scroll")
+    assert re.search(r"overflow-x:\s*auto\s*;", table_scroll)
+    assert re.search(r"max-width:\s*100%\s*;", table_scroll)
+
+    # Every table the app renders sits directly inside the scroll wrapper.
+    js = client.get("/app/app.js").text
+    tables = len(re.findall(r"<table\b", js))
+    wrapped = len(re.findall(r'<div class="table-scroll">\s*<table\b', js))
+    assert tables >= 5
+    assert wrapped == tables, f"{tables - wrapped} <table> not inside <div class=\"table-scroll\">"
