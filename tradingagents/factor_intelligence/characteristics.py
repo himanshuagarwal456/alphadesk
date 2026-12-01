@@ -91,13 +91,23 @@ def compute_characteristics(
     return out
 
 
-def winsorize(values: list[float | None], *, pct: float = 0.025) -> list[float | None]:
+def winsor_bounds(
+    values: list[float | None], *, pct: float = 0.025
+) -> tuple[float, float] | None:
+    """The (low, high) clip points ``winsorize`` uses, or None below 5 values."""
     observed = sorted(v for v in values if v is not None and math.isfinite(v))
     if len(observed) < 5:
-        return values
+        return None
     lo_i = min(len(observed) - 1, max(0, int(pct * len(observed))))
     hi_i = max(lo_i, min(len(observed) - 1, int((1 - pct) * len(observed)) - 1))
-    lo, hi = observed[lo_i], observed[hi_i]
+    return observed[lo_i], observed[hi_i]
+
+
+def winsorize(values: list[float | None], *, pct: float = 0.025) -> list[float | None]:
+    bounds = winsor_bounds(values, pct=pct)
+    if bounds is None:
+        return values
+    lo, hi = bounds
     out: list[float | None] = []
     for v in values:
         if v is None or not math.isfinite(v):
@@ -107,21 +117,35 @@ def winsorize(values: list[float | None], *, pct: float = 0.025) -> list[float |
     return out
 
 
-def standardize(values: list[float | None]) -> list[float | None]:
+def zscore_moments(values: list[float | None]) -> tuple[float, float] | None:
+    """The (mean, std) ``standardize`` uses, or None below 2 values (all z = 0)."""
     observed = [v for v in values if v is not None and math.isfinite(v)]
     if len(observed) < 2:
-        return [0.0 if v is not None else None for v in values]
+        return None
     mean = sum(observed) / len(observed)
     var = sum((v - mean) ** 2 for v in observed) / len(observed)
     std = math.sqrt(var) if var > 1e-12 else 1.0
+    return mean, std
+
+
+def standardize(values: list[float | None]) -> list[float | None]:
+    moments = zscore_moments(values)
+    if moments is None:
+        return [0.0 if v is not None else None for v in values]
+    mean, std = moments
     return [
         (v - mean) / std if v is not None and math.isfinite(v) else None for v in values
     ]
 
 
-def impute_with_median(values: list[float | None]) -> list[float]:
+def median_fill(values: list[float | None]) -> float:
+    """The value ``impute_with_median`` fills a missing value with."""
     observed = [v for v in values if v is not None and math.isfinite(v)]
-    fill = float(median(observed)) if observed else 0.0
+    return float(median(observed)) if observed else 0.0
+
+
+def impute_with_median(values: list[float | None]) -> list[float]:
+    fill = median_fill(values)
     return [float(v) if v is not None and math.isfinite(v) else fill for v in values]
 
 

@@ -110,11 +110,13 @@ _STYLE_DAILY_VOL: dict[str, float] = {
     "LIQUIDITY": 0.0025,
     "DIVIDEND_YIELD": 0.003,
 }
-# Annual specific vol = this share of the fixture's trailing vol, clipped. The
-# style scales and this share are set so a plain cross-sectional regression on
-# the 50 names recovers most planted factor returns (median daily correlation
-# ~0.9); the collinear pairs SIZE/LIQUIDITY and MARKET/LOW_VOLATILITY recover
-# least. Median total vol is ~26% a year.
+# Annual specific vol = this share of the fixture's trailing vol, clipped.
+# Median total vol is ~26% a year. At this noise the daily WLS regression on
+# the 50 names (factor_returns.py) recovers the sectors and MOMENTUM/GROWTH
+# well (daily correlation ~0.85-0.95) but not the collinear pairs
+# SIZE/LIQUIDITY and MARKET/LOW_VOLATILITY (~0.3-0.7): their exposures
+# correlate at about -0.94. ``synthetic_returns(specific_scale=0.1)`` gives
+# every planted factor above 0.95, which is what recovery tests use.
 _SPECIFIC_VOL_SHARE = 0.4
 _SPECIFIC_VOL_BOUNDS = (0.08, 0.30)
 # Exposure values do not depend on the date; one fixed label keeps them cacheable.
@@ -299,6 +301,7 @@ def synthetic_returns(
     as_of: str | None = None,
     window: int = DEFAULT_WINDOW,
     seed: int = DEFAULT_SEED,
+    specific_scale: float = 1.0,
 ) -> SyntheticReturns:
     """Deterministic synthetic daily returns: same inputs, same output.
 
@@ -306,13 +309,20 @@ def synthetic_returns(
     derived from its ticker, so any symbol gets prices and none depends on the
     others requested. Symbols in ``SHORT_HISTORY_FIXTURES`` only have their
     last N returns.
+
+    ``specific_scale`` multiplies every specific vol (1.0, the default, is the
+    prices everything else uses). Tests lower it to check that an estimator
+    recovers factors the 50-name universe cannot tell apart at full noise
+    (SIZE/LIQUIDITY and MARKET/LOW_VOLATILITY exposures are ~0.94 correlated).
     """
     _check_window(window)
+    if not math.isfinite(specific_scale) or specific_scale < 0:
+        raise ValueError(f"specific_scale must be >= 0, got {specific_scale!r}")
     syms = _normalize_symbols(symbols)
     dates = _business_dates(as_of or date.today().isoformat(), window)
     factors = planted_factor_returns(dates, seed=seed)
     exposures = fixture_exposures(syms)
-    vols = planted_specific_vols(syms)
+    vols = planted_specific_vols(syms) * float(specific_scale)
 
     loadings = factors.copy()
     loadings[OTHER_SECTOR_CODE] = factors[list(ESTIMATED_SECTOR_CODES)].mean(axis=1)
