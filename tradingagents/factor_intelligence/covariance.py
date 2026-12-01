@@ -17,7 +17,9 @@ A factor with no return on any day of the window (SECTOR_OTHER, which has no
 universe names) is left out and listed in ``excluded_factors``. The matrix is
 estimated on the days where every remaining factor has a return: skipped
 days, and the rare day a factor was dropped, are left out whole, which keeps
-the matrix positive semidefinite.
+the matrix positive semidefinite. Every day left out is listed in
+``dropped_days`` with its reason, including a day with a non-finite (inf)
+factor return.
 """
 
 from __future__ import annotations
@@ -56,6 +58,15 @@ class ExcludedFactor:
 
 
 @dataclass(frozen=True)
+class DroppedDay:
+    """A day of the window left out of the covariance, and why."""
+
+    index: int
+    date: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
 class FactorCovarianceEstimate:
     """Annualized factor covariance over ``factor_codes`` (kept factors only)."""
 
@@ -68,6 +79,9 @@ class FactorCovarianceEstimate:
     last_date: str | None
     excluded_factors: tuple[ExcludedFactor, ...]
     parameters: dict[str, Any] = field(default_factory=dict)
+    # Days of the window not used, each with its reason (a skipped regression
+    # day, a factor missing that day, or a non-finite factor return).
+    dropped_days: tuple[DroppedDay, ...] = ()
 
     @property
     def volatilities(self) -> np.ndarray:
@@ -106,6 +120,19 @@ def covariance_parameters(
         "covariance_demeaned": "ewma-weighted mean",
         "annualization": int(annualization),
     }
+
+
+def _dropped_reason(day: np.ndarray, codes: Sequence[str]) -> str:
+    if np.isnan(day).all():
+        return "no factor returns (the regression skipped the day)"
+    parts = []
+    missing = [c for c, v in zip(codes, day, strict=True) if np.isnan(v)]
+    infinite = [c for c, v in zip(codes, day, strict=True) if np.isinf(v)]
+    if missing:
+        parts.append(f"no return for {', '.join(missing)}")
+    if infinite:
+        parts.append(f"non-finite return for {', '.join(infinite)}")
+    return "; ".join(parts)
 
 
 def estimate_factor_covariance(
@@ -166,6 +193,15 @@ def estimate_factor_covariance(
         raise ValueError(
             f"{rows.size} day(s) with every factor's return; covariance needs at least 2"
         )
+    kept_codes = [c for c, k in zip(codes, keep, strict=True) if k]
+    dropped = tuple(
+        DroppedDay(
+            index=int(t),
+            date=None if dates is None else str(dates[t]),
+            reason=_dropped_reason(Rk[t], kept_codes),
+        )
+        for t in np.flatnonzero(~np.isfinite(Rk).all(axis=1))
+    )
     X = Rk[rows]
     w = weights_all[rows]  # age is measured from the window's last day
     sw = w.sum()
@@ -185,6 +221,7 @@ def estimate_factor_covariance(
         first_date=None if dates is None else str(dates[rows[0]]),
         last_date=None if dates is None else str(dates[rows[-1]]),
         excluded_factors=excluded,
+        dropped_days=dropped,
         parameters=covariance_parameters(
             half_life=half_life, shrinkage=shrinkage, annualization=annualization
         ),

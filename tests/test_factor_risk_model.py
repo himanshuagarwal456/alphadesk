@@ -581,3 +581,53 @@ def test_covariance_checks_take_the_estimate(covariance) -> None:
     assert report.passed
     vols = report.check("covariance.factor_volatility").value
     assert vols[0] == pytest.approx(float(covariance.volatilities.min()))
+
+
+def test_dropped_days_are_listed_with_their_reason(covariance) -> None:
+    assert covariance.dropped_days == ()
+    rng = np.random.default_rng(12)
+    R = rng.normal(0, 0.01, (60, 3))
+    R[5, :] = np.nan
+    R[20, 1] = np.nan
+    R[30, 2] = np.inf
+    dates = [f"d{t}" for t in range(60)]
+    est = estimate_factor_covariance(R, factor_codes=["A", "B", "C"], dates=dates)
+    assert est.observation_count == 57
+    assert [(d.index, d.date) for d in est.dropped_days] == [(5, "d5"), (20, "d20"), (30, "d30")]
+    reasons = [d.reason for d in est.dropped_days]
+    assert "skipped" in reasons[0]
+    assert reasons[1] == "no return for B"
+    assert reasons[2] == "non-finite return for C"
+
+
+def test_failing_reports_serialize_as_strict_json(covariance, estimate, specific) -> None:
+    import json
+
+    from tradingagents.factor_intelligence.factor_returns import SkippedDay
+
+    bad = covariance.matrix.copy()
+    bad[0, 0] = 0.0  # zero diagonal: infinite condition number
+    nothing = dataclasses.replace(
+        estimate,
+        skipped_days=tuple(
+            SkippedDay(i, None, 0, "planted") for i in range(len(estimate.observation_count))
+        ),
+    )
+    report = (
+        covariance_matrix_checks(bad, covariance.factor_codes)
+        + regression_checks(nothing)
+        + specific_risk_checks(dataclasses.replace(specific, securities=()))
+    )
+    assert not report.passed
+    with pytest.raises(ValueError):
+        json.dumps(report.to_dict(), allow_nan=False)
+    safe = report.to_json_dict()
+    text = json.dumps(safe, allow_nan=False)
+    assert "Infinity" not in text and "NaN" not in text
+    checks = {c["name"]: c for c in safe["checks"]}
+    assert report.check("covariance.condition_number").value == math.inf
+    assert checks["covariance.condition_number"]["value"] is None
+    assert checks["regression.mean_observation_count"]["value"] is None
+    assert checks["specific_risk.volatility"]["value"] == [None, None]
+    assert safe["pass"] is False
+    assert set(safe["failed"]) == {c.name for c in report.failed}

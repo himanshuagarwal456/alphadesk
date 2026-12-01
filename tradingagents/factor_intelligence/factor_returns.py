@@ -66,6 +66,9 @@ WEIGHTINGS = ("sqrt_market_cap", "market_cap", "equal")
 DEFAULT_WEIGHTING = "sqrt_market_cap"
 DEFAULT_CLIP_MADS = 5.0
 DEFAULT_MIN_NAMES = 40
+# R² is NaN when the day's weighted total sum of squares is below this share
+# of the weighted sum of squared returns (a flat cross-section).
+_R2_RELATIVE_TOLERANCE = 1e-12
 
 FIXED_EXPOSURES_DISCLOSURE = (
     "Factor exposures use today's fundamentals, held fixed over the whole "
@@ -323,7 +326,7 @@ def estimate_factor_returns(
         raise ValueError(f"weighting must be one of {WEIGHTINGS}, got {weighting!r}")
     if clip_mads is not None and not (math.isfinite(clip_mads) and clip_mads > 0):
         raise ValueError(f"clip_mads must be positive or None, got {clip_mads!r}")
-    if int(min_names) != min_names or min_names < 1:
+    if isinstance(min_names, bool) or int(min_names) != min_names or min_names < 1:
         raise ValueError(f"min_names must be a positive integer, got {min_names!r}")
     n_fac = X.shape[1]
     date_labels = _labels(dates, n_days, "dates")
@@ -395,7 +398,13 @@ def estimate_factor_returns(
         se_out[t, cols] = se
         with np.errstate(divide="ignore", invalid="ignore"):
             t_out[t, cols] = f / se
-        r2_out[t] = 1.0 - float(np.sum(w * e_fit**2)) / total if total > 0 else np.nan
+        # On a flat day (every name the same return) the total sum of squares
+        # is float noise, not zero: R² is undefined there, so NaN.
+        r2_out[t] = (
+            1.0 - float(np.sum(w * e_fit**2)) / total
+            if total > _R2_RELATIVE_TOLERANCE * float(np.sum(w * r_fit**2))
+            else np.nan
+        )
         cond_out[t] = float((s[0] / s[-1]) ** 2)
         resid_out[t, names] = r_raw - fitted
         # h_ii = w_i x_i'(X'WX)^-1 x_i: the share of a name's own return its

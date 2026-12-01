@@ -27,6 +27,9 @@ Specific risk:
 
 A check with nothing to measure (no estimated day, no estimated security)
 fails: its value is NaN.
+
+A failing report can hold inf or NaN, which strict JSON has no words for:
+store and serve ``ValidationReport.to_json_dict()``, where they are null.
 """
 
 from __future__ import annotations
@@ -117,8 +120,32 @@ class ValidationReport:
             "checks": [c.to_dict() for c in self.checks],
         }
 
+    def to_json_dict(self) -> dict[str, Any]:
+        """``to_dict`` with every non-finite number (an infinite condition
+        number, a NaN "nothing to check" value) as None, so the report can be
+        stored and served as strict JSON. Use this to store or serve a report."""
+        return json_safe(self.to_dict())
+
     def __add__(self, other: ValidationReport) -> ValidationReport:
         return ValidationReport(self.checks + other.checks)
+
+
+def json_safe(value: Any) -> Any:
+    """``value`` with every non-finite float (inf, -inf, NaN) replaced by None,
+    through nested dicts, lists and tuples; numpy scalars become Python ones."""
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return json_safe(value.tolist())
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        return float(value) if math.isfinite(value) else None
+    return value
 
 
 def _num(x: float) -> float:

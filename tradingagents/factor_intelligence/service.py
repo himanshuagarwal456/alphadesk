@@ -1,12 +1,17 @@
-"""Portfolio Factor Intelligence application service (Batch 1)."""
+"""Portfolio Factor Intelligence application service (Batch 1 exposures,
+Batch 2 risk models)."""
 
 from __future__ import annotations
 
+import logging
 from datetime import date
+from typing import Any
 
 from sqlalchemy.orm import Session
 
+from tradingagents.factor_intelligence import prices, risk_model as risk_models
 from tradingagents.factor_intelligence.catalog import (
+    MODEL_NAME,
     active_model_version,
     default_factor_definitions,
 )
@@ -22,6 +27,7 @@ from tradingagents.factor_intelligence.fixtures import (
 from tradingagents.factor_intelligence.schemas import (
     FactorDefinition,
     FactorModelVersion,
+    ModelStatus,
     PortfolioFactorExposureReport,
     SecurityFactorExposure,
     SecurityFundamentalSnapshot,
@@ -34,6 +40,40 @@ from tradingagents.persistence.repositories.state import PortfolioStateRepositor
 from tradingagents.portfolio.schemas import Portfolio
 from tradingagents.portfolio.service import CURRENT_SNAPSHOT_ID
 
+logger = logging.getLogger(__name__)
+
+
+class RiskModelValidationError(RuntimeError):
+    """The risk version for the requested date failed validation (§23), now or
+    when it was built. It is stored FAILED with its report and is never
+    active; ``active`` is the risk version that stays active (None if none).
+
+    The FAILED version and its report are only flushed: commit the session
+    (do not roll it back) to keep them, so the date is not re-estimated.
+    """
+
+    def __init__(
+        self,
+        version: FactorModelVersion,
+        report: dict[str, Any] | None,
+        active: FactorModelVersion | None,
+    ):
+        failed = ", ".join((report or {}).get("failed", [])) or "unknown"
+        super().__init__(
+            f"risk model {version.id} for {version.effective_date} failed validation: {failed}"
+        )
+        self.version = version
+        self.report = report
+        self.active = active
+
+
+class RiskModelBuildInProgressError(RuntimeError):
+    """The risk version for the requested date is stored but still building."""
+
+    def __init__(self, version: FactorModelVersion):
+        super().__init__(f"risk model {version.id} is {version.status.value}")
+        self.version = version
+
 
 class FactorIntelligenceService:
     def __init__(self, session: Session, *, workspace_id: str):
@@ -42,7 +82,9 @@ class FactorIntelligenceService:
         self._repo = FactorIntelligenceRepository(session)
 
     def ensure_catalog(self, *, as_of: str | None = None) -> FactorModelVersion:
-        existing = self._repo.get_active_model()
+        """The active Batch 1 exposure model (by name: a risk version never
+        stands in for it), created on first use."""
+        existing = self._repo.get_active_model(MODEL_NAME)
         if existing is not None:
             return existing
         model = active_model_version(as_of=as_of or date.today().isoformat())
@@ -161,3 +203,114 @@ class FactorIntelligenceService:
             model_version_id=model_version_id,
             portfolio_id=snapshot_id,
         )
+
+    # ------------------------------------------------------------------
+    # Batch 2: versioned risk models, estimated on demand
+
+    def get_active_risk_model(self) -> FactorModelVersion | None:
+        return self._repo.get_active_model(risk_models.RISK_MODEL_NAME)
+
+    def ensure_risk_model(
+        self, as_of: str | None = None, *, source: str | None = None
+    ) -> FactorModelVersion:
+        """The risk version for ``as_of`` and the price source, estimated on demand.
+
+        ``source`` (else ``ALPHADESK_FACTOR_PRICE_SOURCE``, else auto) picks the
+        prices. A version already stored for the date, source and current
+        parameters is returned without loading prices or estimating (under auto,
+        a live version is preferred to a fixture one). Otherwise prices are
+        loaded, a BUILDING version is inserted, estimated, moved to VALIDATING,
+        checked (§23) and moved to ACTIVE, archiving the previous active risk
+        version; or to FAILED with its report, leaving the previous one active,
+        and ``RiskModelValidationError`` is raised.
+
+        A version stored ACTIVE or ARCHIVED (validated, later superseded) is
+        returned as is; a FAILED one raises ``RiskModelValidationError`` again
+        without re-estimating.
+        """
+        day = as_of or date.today().isoformat()
+        requested = prices.resolve_price_source(source)
+        candidates = ("live", "fixture") if requested == "auto" else (requested,)
+        for price_source in candidates:
+            found = self._repo.get_model(risk_models.risk_model_version_id(day, price_source))
+            if found is not None:
+                return self._settled(found)
+
+        history = prices.load_price_history(as_of=day, source=requested)
+        version = risk_models.new_risk_model_version(day, history.price_source)
+        stored, inserted = self._repo.insert_model(version)
+        if not inserted:
+            return self._settled(stored)
+        return self._build(version, history)
+
+    def _settled(self, version: FactorModelVersion) -> FactorModelVersion:
+        if version.status in (ModelStatus.ACTIVE, ModelStatus.ARCHIVED):
+            return version
+        if version.status == ModelStatus.FAILED:
+            raise RiskModelValidationError(
+                version,
+                self._repo.get_validation_report(version.id),
+                self.get_active_risk_model(),
+            )
+        raise RiskModelBuildInProgressError(version)
+
+    def _build(
+        self, version: FactorModelVersion, history: prices.PriceHistory
+    ) -> FactorModelVersion:
+        vid = version.id
+        logger.info(
+            "estimating risk model %s for %s on %s prices",
+            vid,
+            version.effective_date,
+            history.price_source,
+        )
+        try:
+            estimate = risk_models.estimate_risk_model(history, as_of=version.effective_date)
+        except ValueError as exc:
+            report = risk_models.estimation_error_report(exc)
+            self._repo.save_validation_report(vid, report.to_json_dict())
+            failed = self._repo.set_model_status(vid, ModelStatus.BUILDING, ModelStatus.FAILED)
+            logger.warning("risk model %s failed to estimate: %s", vid, exc)
+            raise RiskModelValidationError(
+                failed, report.to_json_dict(), self.get_active_risk_model()
+            ) from exc
+        self._repo.save_risk_estimates(
+            vid,
+            factor_returns=estimate.factor_return_rows(),
+            covariance=estimate.covariance_record(),
+            specific_risk=estimate.specific_risk_rows(),
+            residuals=estimate.residual_rows(),
+        )
+        self._repo.set_model_status(vid, ModelStatus.BUILDING, ModelStatus.VALIDATING)
+
+        report = risk_models.validate_estimate(estimate).to_json_dict()
+        self._repo.save_validation_report(vid, report)
+        if not report["pass"]:
+            failed = self._repo.set_model_status(vid, ModelStatus.VALIDATING, ModelStatus.FAILED)
+            logger.warning(
+                "risk model %s failed validation (%s); the active version is unchanged",
+                vid,
+                ", ".join(report["failed"]),
+            )
+            raise RiskModelValidationError(failed, report, self.get_active_risk_model())
+        active = self._repo.activate_model(vid)
+        logger.info("risk model %s is active", vid)
+        return active
+
+    def load_risk_model(self, version_id: str) -> risk_models.StoredRiskModel:
+        """A stored risk version with its factor returns, covariance, specific
+        risk and validation report (residuals: ``risk_model_residuals``)."""
+        version = self._repo.get_model(version_id)
+        if version is None or not risk_models.is_risk_model(version):
+            raise KeyError(f"no risk model version {version_id}")
+        return risk_models.StoredRiskModel.from_records(
+            version,
+            factor_returns=self._repo.get_factor_returns(version_id),
+            covariance=self._repo.get_factor_covariance(version_id),
+            specific_risk=self._repo.get_specific_risk(version_id),
+            validation_report=self._repo.get_validation_report(version_id),
+        )
+
+    def risk_model_residuals(self, version_id: str):
+        """dates x symbols residuals of a stored risk version (NaN where none)."""
+        return risk_models.residuals_frame(self._repo.get_residuals(version_id))

@@ -445,6 +445,8 @@ def test_bad_inputs_are_refused(universe) -> None:
         estimate_factor_returns(R, universe.matrix, universe.market_caps, clip_mads=0)
     with pytest.raises(ValueError):
         estimate_factor_returns(R, universe.matrix, universe.market_caps, min_names=0)
+    with pytest.raises(ValueError, match="min_names"):
+        estimate_factor_returns(R, universe.matrix, universe.market_caps, min_names=True)
     with pytest.raises(ValueError):
         estimate_factor_returns(R, universe.matrix, universe.market_caps, dates=["2026-01-01"])
     with pytest.raises(ValueError, match="no fixture fundamentals"):
@@ -464,3 +466,23 @@ def test_specific_scale_only_scales_the_specific_noise(planted) -> None:
     assert np.allclose(low.specific_vols, 0.1 * planted.specific_vols)
     with pytest.raises(ValueError):
         prices.synthetic_returns(UNIVERSE, as_of=AS_OF, specific_scale=-1.0)
+
+
+def test_r_squared_is_nan_on_a_flat_day(universe) -> None:
+    # Every name has the same return: the total sum of squares is float noise,
+    # so R² is undefined (it used to come out as about -235).
+    flat = estimate_factor_returns(
+        np.full((1, len(universe.symbols)), 0.01), universe.matrix, universe.market_caps
+    )
+    assert flat.skipped_days == ()
+    assert math.isnan(flat.r_squared[0])
+    zero = estimate_factor_returns(
+        np.zeros((1, len(universe.symbols))), universe.matrix, universe.market_caps
+    )
+    assert math.isnan(zero.r_squared[0])
+    # An ordinary day still gets a real R².
+    rng = np.random.default_rng(11)
+    day = estimate_factor_returns(
+        rng.normal(0, 0.01, (1, len(universe.symbols))), universe.matrix, universe.market_caps
+    )
+    assert 0.0 <= day.r_squared[0] <= 1.0

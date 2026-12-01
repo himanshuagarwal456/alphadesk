@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -605,3 +606,109 @@ class PortfolioFactorExposureRow(Base):
     factor_code: Mapped[str] = mapped_column(String(64), nullable=False)
     effective_date: Mapped[str] = mapped_column(String(16), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+# Batch 2 risk-model estimates. Every row is keyed by the FactorModelVersion
+# it belongs to and written once, when that version is built.
+
+_MODEL_VERSION_FK = "factor_model_versions.id"
+
+
+class FactorReturnRow(Base):
+    """One day of a risk version's §9 regression: factor returns and diagnostics."""
+
+    __tablename__ = "factor_returns"
+    __table_args__ = (
+        UniqueConstraint("model_version_id", "date", name="uq_factor_returns_version_date"),
+    )
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey(_MODEL_VERSION_FK, ondelete="CASCADE"), nullable=False
+    )
+    date: Mapped[str] = mapped_column(String(16), nullable=False)
+    factor_returns: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    standard_errors: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    t_statistics: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    r_squared: Mapped[float | None] = mapped_column(Float, nullable=True)
+    condition_number: Mapped[float | None] = mapped_column(Float, nullable=True)
+    clipped_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    skip_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FactorCovarianceRow(Base):
+    """A risk version's annualized factor covariance (§10), one per version."""
+
+    __tablename__ = "factor_covariances"
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey(_MODEL_VERSION_FK, ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    factor_codes: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    matrix: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class SecuritySpecificRiskRow(Base):
+    """One security's specific risk (§11) in a risk version."""
+
+    __tablename__ = "security_specific_risks"
+    __table_args__ = (
+        UniqueConstraint(
+            "model_version_id", "symbol", name="uq_security_specific_risks_version_symbol"
+        ),
+    )
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey(_MODEL_VERSION_FK, ondelete="CASCADE"), nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    specific_variance: Mapped[float | None] = mapped_column(Float, nullable=True)
+    specific_volatility: Mapped[float | None] = mapped_column(Float, nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class SecurityResidualRow(Base):
+    """One security's daily regression residuals (and leverage) in a risk version."""
+
+    __tablename__ = "security_residuals"
+    __table_args__ = (
+        UniqueConstraint(
+            "model_version_id", "symbol", name="uq_security_residuals_version_symbol"
+        ),
+    )
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey(_MODEL_VERSION_FK, ondelete="CASCADE"), nullable=False
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class FactorModelValidationReportRow(Base):
+    """A risk version's §23 validation report, kept whether it passed or failed."""
+
+    __tablename__ = "factor_model_validation_reports"
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    model_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey(_MODEL_VERSION_FK, ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    report: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
